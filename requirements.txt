@@ -1,0 +1,4 @@
+flask
+pymongo==4.6.1
+yt-dlp
+gunicorn
