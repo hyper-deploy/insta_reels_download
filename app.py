@@ -8,7 +8,7 @@ from bson.objectid import ObjectId
 import yt_dlp
 
 # ============================================================
-# CONFIG
+# CONFIG (নতুন Render URL বসানো হয়েছে)
 # ============================================================
 MONGO_URI = os.environ.get(
     "MONGO_URI",
@@ -16,12 +16,13 @@ MONGO_URI = os.environ.get(
 )
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "admin123")
 SECRET_KEY = os.environ.get("SECRET_KEY", "change-this-secret-key-12345")
-BASE_URL = os.environ.get("BASE_URL", "https://k5j.onrender.com")
+BASE_URL = os.environ.get("BASE_URL", "https://insta-reels-download-wk5j.onrender.com")
 
 app = Flask(__name__)
 app.secret_key = SECRET_KEY
 app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(days=30)
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+app.url_map.strict_slashes = False
 
 client = MongoClient(MONGO_URI)
 db = client.get_default_database()
@@ -55,31 +56,34 @@ def bd_today():
     return (datetime.utcnow() + timedelta(hours=6)).strftime("%Y-%m-%d")
 
 
-def quota_info(key, consume=False):
+def quota_check_only(key):
     limit = key.get("daily_limit", 0)
     if limit == 0:
         return True, None, 0, 0
-
     today = bd_today()
-    filt = {"key_id": str(key["_id"]), "date": today}
-
-    if consume:
-        doc = quotas_col.find_one_and_update(
-            filt,
-            {
-                "$inc": {"count": 1},
-                "$setOnInsert": {"expires_at": datetime.utcnow() + timedelta(days=2)}
-            },
-            upsert=True,
-            return_document=ReturnDocument.AFTER,
-        )
-    else:
-        doc = quotas_col.find_one(filt)
-
+    doc = quotas_col.find_one({"key_id": str(key["_id"]), "date": today})
     used = (doc or {}).get("count", 0)
     remaining = max(0, limit - used)
-    allowed = used <= limit
+    allowed = used < limit
     return allowed, remaining, used, limit
+
+
+def quota_consume(key):
+    limit = key.get("daily_limit", 0)
+    if limit == 0:
+        return None
+    today = bd_today()
+    doc = quotas_col.find_one_and_update(
+        {"key_id": str(key["_id"]), "date": today},
+        {
+            "$inc": {"count": 1},
+            "$setOnInsert": {"expires_at": datetime.utcnow() + timedelta(days=2)}
+        },
+        upsert=True,
+        return_document=ReturnDocument.AFTER,
+    )
+    used = doc["count"]
+    return max(0, limit - used)
 
 
 def get_api_key_from_request():
@@ -107,10 +111,10 @@ def key_status_dict(key):
         days_left_int = None
         expired = False
 
-    allowed, remaining, used, limit = quota_info(key, consume=False)
+    allowed, remaining, used, limit = quota_check_only(key)
 
     return {
-        "valid": True,
+        "valid": not expired,
         "expired": expired,
         "expires_at": exp.strftime("%Y-%m-%d %H:%M UTC") if exp else None,
         "permanent": exp is None,
@@ -119,7 +123,7 @@ def key_status_dict(key):
         "unlimited": limit == 0,
         "used_today": used,
         "remaining_today": remaining if limit > 0 else None,
-        "limit_reached": (limit > 0 and used >= limit),
+        "limit_reached": (limit > 0 and not allowed),
         "resets_at": "রাত ১২:০০ (বাংলাদেশ সময়)",
     }
 
@@ -130,6 +134,9 @@ def resolve_reel_url():
         u = (payload.get("url") or "").strip()
         if u:
             return u
+        r = (payload.get("reel") or "").strip()
+        if r:
+            return f"https://www.instagram.com/reel/{r}/"
 
     url = (request.args.get("url") or "").strip()
     if url:
@@ -142,9 +149,6 @@ def resolve_reel_url():
         return url
 
     reel = (request.args.get("reel") or "").strip()
-    if not reel and request.view_args:
-        reel = request.view_args.get("reel") or ""
-
     if reel:
         if reel.upper() in ("REEL_ID", "REELID", "ID", "REEL_SHORTCODE"):
             return ""
@@ -154,6 +158,17 @@ def resolve_reel_url():
             return "https://" + reel if not reel.startswith("http") else reel
         return f"https://www.instagram.com/reel/{reel}/"
     return ""
+
+
+def _find_key(raw_key):
+    if not raw_key:
+        return None, "API key দেওয়া হয়নি। লিংকে ?key=YOUR_API_KEY যোগ করুন।"
+    key = api_keys_col.find_one({"key_hash": hash_key(raw_key), "active": True})
+    if not key:
+        return None, "API key টি বৈধ নয় বা ডিলিট করা হয়েছে।"
+    if key.get("expires_at") and key["expires_at"] < datetime.utcnow():
+        return key, "API key-এর মেয়াদ শেষ হয়ে গেছে।"
+    return key, None
 
 
 # ============================================================
@@ -249,12 +264,12 @@ STATUS_HTML = """
   <main class="w-full max-w-2xl mx-auto px-3 sm:px-6 py-6">
 
     <div class="text-center mb-5">
-      <h1 class="text-xl sm:text-2xl font-bold">🔍 API Link Status</h1>
+      <h1 class="text-xl sm:text-2xl font-bold">🔍 API Link Status & Details</h1>
       <p class="text-slate-300 text-xs mt-1">লিংক কাজ করছে কি না, Credit ও Days</p>
     </div>
 
     {% if error %}
-      <div class="mb-4 p-4 rounded-xl bg-red-500/20 border border-red-400/40 text-red-100 text-sm">
+      <div class="mb-4 p-4 rounded-xl bg-red-500/20 border border-red-400/40 text-red-100 text-sm break-words">
         ❌ {{ error }}
       </div>
     {% endif %}
@@ -320,14 +335,22 @@ STATUS_HTML = """
       </div>
 
       {% if key_str %}
-      <div class="bg-white/10 backdrop-blur-xl rounded-2xl p-4 sm:p-5 border border-white/20">
-        <h2 class="font-semibold mb-2">🎬 এই লিংক দিয়েই Reel ডাউনলোড করবেন</h2>
-        <p class="text-xs text-slate-300 mb-2">
-          নিচের লিংকের শেষে শুধু <b>&amp;url=আসল_রিল_লিংক</b> যোগ করলেই ভিডিও ডাউনলোড হবে।
-        </p>
-        <div class="flex items-stretch gap-2">
-          <code id="base-link" class="flex-1 bg-black/50 rounded-lg p-2.5 text-[11px] font-mono text-emerald-200 break-all">{{ BASE_URL }}/api?key={{ key_str }}</code>
-          <button onclick="copyText('base-link', this)" class="shrink-0 px-3 py-2 rounded-lg bg-purple-600 text-white text-xs font-bold">Copy</button>
+      <div class="bg-white/10 backdrop-blur-xl rounded-2xl p-4 sm:p-5 border border-white/20 space-y-4">
+        <div>
+          <h2 class="font-semibold mb-1.5">🎬 Reel Download Link (Browser / Telegram Bot)</h2>
+          <p class="text-xs text-slate-300 mb-2">শেষে <b>url=</b> দিয়ে আসল রিলের লিংক বসান। ব্রাউজারে খুললে সরাসরি ভিডিও নামবে, আর Bot/Code-এ JSON চাইলে শেষে <b>&amp;format=json</b> দিন।</p>
+          <div class="flex items-stretch gap-2">
+            <code id="dl-link" class="flex-1 bg-black/50 rounded-lg p-2.5 text-[11px] font-mono text-emerald-200 break-all">{{ BASE_URL }}/?key={{ key_str }}&url=https://www.instagram.com/reel/REEL_ID/</code>
+            <button onclick="copyText('dl-link', this)" class="shrink-0 px-3 py-2 rounded-lg bg-purple-600 text-white text-xs font-bold">Copy</button>
+          </div>
+        </div>
+
+        <div>
+          <h2 class="font-semibold mb-1.5">🔗 শুধু Details Check Link</h2>
+          <div class="flex items-stretch gap-2">
+            <code id="base-link" class="flex-1 bg-black/50 rounded-lg p-2.5 text-[11px] font-mono text-emerald-200 break-all">{{ BASE_URL }}/?key={{ key_str }}</code>
+            <button onclick="copyText('base-link', this)" class="shrink-0 px-3 py-2 rounded-lg bg-emerald-600 text-white text-xs font-bold">Copy</button>
+          </div>
         </div>
       </div>
       {% endif %}
@@ -425,39 +448,37 @@ DASHBOARD_HTML = """
       {% endif %}
     </div>
 
-    <!-- ONE LINK SETUP -->
     <div class="bg-white/10 backdrop-blur-xl rounded-2xl p-4 sm:p-5 border border-white/20">
-      <h2 class="text-base sm:text-lg font-semibold mb-1">🚀 একটাই লিংক (API Key সহ)</h2>
-      <p class="text-[11px] text-slate-400 mb-3">এই লিংক Google/Browser-এ পেস্ট করলেই দেখাবে লিংক কাজ করছে কি না, Credit ও Days।</p>
+      <h2 class="text-base sm:text-lg font-semibold mb-1">🚀 Universal Link (Website + Key)</h2>
+      <p class="text-[11px] text-slate-400 mb-3">এই লিংক Google/Browser, Telegram Bot বা যেকোনো জায়গায় ব্যবহার করা যাবে।</p>
 
       {% set K = new_key if new_key else 'YOUR_API_KEY' %}
 
       <div class="mb-4">
         <div class="flex items-center justify-between mb-1.5">
-          <span class="text-xs font-semibold text-emerald-300">🔍 Check / Status Link (এটাই Google-এ পেস্ট করুন)</span>
+          <span class="text-xs font-semibold text-emerald-300">🔍 Details / Status Link</span>
           <div class="flex gap-1.5">
             <button onclick="copyText('main-link', this)" class="px-2.5 py-1 rounded-lg bg-emerald-600 text-white text-[11px] font-medium">Copy</button>
-            <a href="{{ BASE_URL }}/api?key={{ K }}" target="_blank" class="px-2.5 py-1 rounded-lg bg-purple-600 text-white text-[11px] font-medium">Open</a>
+            <a href="{{ BASE_URL }}/?key={{ K }}" target="_blank" class="px-2.5 py-1 rounded-lg bg-purple-600 text-white text-[11px] font-medium">Open</a>
           </div>
         </div>
-        <pre id="main-link" class="bg-black/40 rounded-lg p-2.5 text-[11px] sm:text-xs text-emerald-200 overflow-x-auto whitespace-pre-wrap break-all">{{ BASE_URL }}/api?key={{ K }}</pre>
+        <pre id="main-link" class="bg-black/40 rounded-lg p-2.5 text-[11px] sm:text-xs text-emerald-200 overflow-x-auto whitespace-pre-wrap break-all">{{ BASE_URL }}/?key={{ K }}</pre>
       </div>
 
       <div class="mb-4">
         <div class="flex items-center justify-between mb-1.5">
-          <span class="text-xs font-semibold text-slate-200">🎬 Reel Download করতে (একই লিংক + url)</span>
+          <span class="text-xs font-semibold text-slate-200">🎬 Reel Download Link (Browser / Bot)</span>
           <button onclick="copyText('dl-format', this)" class="px-2.5 py-1 rounded-lg bg-purple-600 text-white text-[11px] font-medium">Copy</button>
         </div>
-        <pre id="dl-format" class="bg-black/40 rounded-lg p-2.5 text-[11px] sm:text-xs text-emerald-200 overflow-x-auto whitespace-pre-wrap break-all">{{ BASE_URL }}/api?key={{ K }}&url=https://www.instagram.com/reel/XXXX/</pre>
-        <p class="text-[11px] text-slate-400 mt-1">শেষে <b>url=</b> এর জায়গায় আসল রিলের লিংক বসান।</p>
+        <pre id="dl-format" class="bg-black/40 rounded-lg p-2.5 text-[11px] sm:text-xs text-emerald-200 overflow-x-auto whitespace-pre-wrap break-all">{{ BASE_URL }}/?key={{ K }}&url=https://www.instagram.com/reel/XXXX/</pre>
       </div>
 
       <div>
         <div class="flex items-center justify-between mb-1.5">
-          <span class="text-xs font-semibold text-slate-200">🖥️ Script / JSON API</span>
+          <span class="text-xs font-semibold text-slate-200">🤖 Bot / Script JSON Link</span>
           <button onclick="copyText('json-format', this)" class="px-2.5 py-1 rounded-lg bg-purple-600 text-white text-[11px] font-medium">Copy</button>
         </div>
-        <pre id="json-format" class="bg-black/40 rounded-lg p-2.5 text-[11px] sm:text-xs text-emerald-200 overflow-x-auto whitespace-pre-wrap break-all">{{ BASE_URL }}/api/download?url=https://www.instagram.com/reel/XXXX/&key={{ K }}</pre>
+        <pre id="json-format" class="bg-black/40 rounded-lg p-2.5 text-[11px] sm:text-xs text-emerald-200 overflow-x-auto whitespace-pre-wrap break-all">{{ BASE_URL }}/?key={{ K }}&url=https://www.instagram.com/reel/XXXX/&format=json</pre>
       </div>
     </div>
   </main>
@@ -555,13 +576,136 @@ def logout():
     return redirect(url_for("login"))
 
 
+# ============================================================
+# ROOT + UNIVERSAL API (/?key=...)
+# ============================================================
+def _wants_json():
+    return (
+        request.args.get("format") == "json"
+        or request.path.startswith("/api/download")
+        or "application/json" in (request.headers.get("Accept") or "")
+    )
+
+
+def _show_status(raw_key, error=None, note=None, status_code=200):
+    key, err = _find_key(raw_key)
+    if err and not key:
+        return render_template_string(
+            STATUS_HTML, error=err or error, note=note, info=None,
+            key_str=raw_key, BASE_URL=BASE_URL
+        ), 401
+    info = key_status_dict(key)
+    if err:
+        error = err
+    if info["limit_reached"] and not note:
+        note = "আজকের ডাউনলোড Credit শেষ। রাত ১২টার পর আবার Credit যোগ হবে।"
+    return render_template_string(
+        STATUS_HTML, error=error, note=note, info=info,
+        key_str=raw_key, BASE_URL=BASE_URL
+    ), status_code
+
+
 @app.route("/")
-@login_required
-def dashboard():
-    keys = list(api_keys_col.find().sort("created_at", -1))
-    sessions_count = sessions_col.count_documents({})
-    new_key = session.get("new_key")
-    return render(DASHBOARD_HTML, "dash", keys=keys, sessions_count=sessions_count, new_key=new_key, BASE_URL=BASE_URL)
+def root():
+    # key থাকলে -> Universal API (status বা download)
+    raw_key = get_api_key_from_request()
+    if raw_key:
+        return _handle_universal(raw_key)
+
+    # key না থাকলে -> Admin Dashboard / Login
+    if not session.get("logged_in"):
+        return redirect(url_for("login"))
+    return dashboard()
+
+
+def _handle_universal(raw_key):
+    url = resolve_reel_url()
+
+    # শুধু key, url নেই -> Status / Details
+    if not url:
+        if request.args.get("format") == "json" or "application/json" in (request.headers.get("Accept") or ""):
+            key, err = _find_key(raw_key)
+            if err and not key:
+                return jsonify(valid=False, error=err), 401
+            info = key_status_dict(key)
+            return jsonify(valid=not bool(err), key_info=info, error=err)
+        return _show_status(raw_key)
+
+    # url আছে -> Download
+    key, err = _find_key(raw_key)
+    if err or not key:
+        if _wants_json():
+            return jsonify(valid=False, error=err or "invalid_api_key"), 401
+        return _show_status(raw_key, error=err)
+
+    allowed, remaining, used, limit = quota_check_only(key)
+    if not allowed:
+        msg = f"আজকের ডেইলি লিমিট ({limit}) শেষ। রাত ১২টার পর রিসেট হবে।"
+        if _wants_json():
+            return jsonify(error="daily_limit_exceeded", limit=limit), 429
+        return _show_status(raw_key, note=msg, status_code=429)
+
+    picked = list(sessions_col.aggregate([{"$sample": {"size": 1}}]))
+    if not picked:
+        msg = "Admin Panel-এ কোনো Instagram sessionid সেভ করা নেই।"
+        if _wants_json():
+            return jsonify(error="no_session_configured"), 500
+        return _show_status(raw_key, error=msg, status_code=500)
+
+    try:
+        direct = extract_direct_url(url, picked[0]["sessionid"])
+    except Exception as e:
+        if _wants_json():
+            return jsonify(error=f"extract_failed: {e}"), 500
+        return _show_status(raw_key, error=f"Reel extract failed: {e}", status_code=500)
+
+    # সফল হলে credit consume
+    new_remaining = quota_consume(key)
+    if limit > 0:
+        remaining = new_remaining
+
+    if _wants_json():
+        return jsonify(success=True, download_url=direct, remaining_quota=remaining)
+    return redirect(direct)
+
+
+@app.route("/api")
+@app.route("/status")
+@app.route("/check")
+def unified_api():
+    raw_key = get_api_key_from_request()
+    return _handle_universal(raw_key)
+
+
+@app.route("/api/download", methods=["GET", "POST"])
+def api_download():
+    raw_key = get_api_key_from_request()
+    key, err = _find_key(raw_key)
+    if err or not key:
+        return jsonify(error=err or "invalid_api_key"), 401
+
+    url = resolve_reel_url()
+    if not url:
+        return jsonify(error="missing_url"), 400
+
+    allowed, remaining, used, limit = quota_check_only(key)
+    if not allowed:
+        return jsonify(error="daily_limit_exceeded", limit=limit), 429
+
+    picked = list(sessions_col.aggregate([{"$sample": {"size": 1}}]))
+    if not picked:
+        return jsonify(error="no_session_configured"), 500
+
+    try:
+        direct = extract_direct_url(url, picked[0]["sessionid"])
+    except Exception as e:
+        return jsonify(error=f"extract_failed: {e}"), 500
+
+    new_remaining = quota_consume(key)
+    if limit > 0:
+        remaining = new_remaining
+
+    return jsonify(success=True, download_url=direct, remaining_quota=remaining)
 
 
 @app.route("/generate", methods=["POST"])
@@ -645,130 +789,16 @@ def delete_session(oid):
     return redirect(url_for("admin"))
 
 
-# ============================================================
-# STATUS + SINGLE LINK API
-# ============================================================
-def _find_key(raw_key):
-    if not raw_key:
-        return None, "API key দেওয়া হয়নি। URL-এ ?key=YOUR_API_KEY যোগ করুন।"
-    key = api_keys_col.find_one({"key_hash": hash_key(raw_key), "active": True})
-    if not key:
-        return None, "API key টি বৈধ নয় বা ডিলিট করা হয়েছে।"
-    if key.get("expires_at") and key["expires_at"] < datetime.utcnow():
-        return key, "API key-এর মেয়াদ শেষ হয়ে গেছে।"
-    return key, None
-
-
-def _wants_json():
-    return (
-        request.path.startswith("/api/download")
-        or request.args.get("format") == "json"
-        or "application/json" in (request.headers.get("Accept") or "")
-    )
-
-
-def _show_status(raw_key, error=None, note=None):
-    key, err = _find_key(raw_key)
-    if err and not key:
-        return render_template_string(STATUS_HTML, error=err or error, note=note, info=None, key_str=raw_key, BASE_URL=BASE_URL), 401
-    info = key_status_dict(key)
-    if err:
-        error = err
-    if info["limit_reached"] and not note:
-        note = "আজকের ডাউনলোড Credit শেষ। রাত ১২টার পর আবার Credit যোগ হবে।"
-    return render_template_string(STATUS_HTML, error=error, note=note, info=info, key_str=raw_key, BASE_URL=BASE_URL), 200
-
-
-# MAIN SINGLE LINK: /api?key=...  (no url -> status page; with url -> download)
-@app.route("/api")
-@app.route("/status")
-@app.route("/check")
-def unified_api():
-    raw_key = get_api_key_from_request()
-    url = resolve_reel_url()
-
-    # No reel URL -> show status page / JSON
-    if not url:
-        if request.args.get("format") == "json":
-            key, err = _find_key(raw_key)
-            if err and not key:
-                return jsonify(valid=False, error=err), 401
-            info = key_status_dict(key)
-            return jsonify(valid=not bool(err), key_info=info, error=err)
-        return _show_status(raw_key)
-
-    # URL present -> validate key & expiry
-    key, err = _find_key(raw_key)
-    if err or not key:
-        if _wants_json():
-            return jsonify(valid=False, error=err or "invalid_api_key"), 401
-        return _show_status(raw_key, error=err)
-
-    # Check quota & consume
-    allowed, remaining, used, limit = quota_info(key, consume=True)
-    if not allowed:
-        msg = f"আজকের ডেইলি লিমিট ({limit}) শেষ। রাত ১২টার পর রিসেট হবে।"
-        if _wants_json():
-            return jsonify(error="daily_limit_exceeded", limit=limit), 429
-        return _show_status(raw_key, note=msg)
-
-    picked = list(sessions_col.aggregate([{"$sample": {"size": 1}}]))
-    if not picked:
-        msg = "Admin Panel-এ কোনো Instagram sessionid সেভ করা নেই।"
-        if _wants_json():
-            return jsonify(error="no_session_configured"), 500
-        return _show_status(raw_key, error=msg)
-
-    try:
-        direct = extract_direct_url(url, picked[0]["sessionid"])
-        if _wants_json():
-            return jsonify(success=True, download_url=direct, remaining_quota=remaining)
-        return redirect(direct)
-    except Exception as e:
-        if _wants_json():
-            return jsonify(error=f"extract_failed: {e}"), 500
-        return _show_status(raw_key, error=f"Reel extract failed: {e}")
-
-
-# JSON download endpoint for scripts/curl
-@app.route("/api/download", methods=["GET", "POST"])
-def api_download():
-    raw_key = get_api_key_from_request()
-    key, err = _find_key(raw_key)
-    if err or not key:
-        return jsonify(error=err or "invalid_api_key"), 401
-
-    url = resolve_reel_url()
-    if not url:
-        return jsonify(error="missing_url"), 400
-
-    allowed, remaining, used, limit = quota_info(key, consume=True)
-    if not allowed:
-        return jsonify(error="daily_limit_exceeded", limit=limit), 429
-
-    picked = list(sessions_col.aggregate([{"$sample": {"size": 1}}]))
-    if not picked:
-        return jsonify(error="no_session_configured"), 500
-
-    try:
-        direct = extract_direct_url(url, picked[0]["sessionid"])
-        return jsonify(success=True, download_url=direct, remaining_quota=remaining)
-    except Exception as e:
-        return jsonify(error=f"extract_failed: {e}"), 500
-
-
-# Backward compatibility for /dl/...
+# Backward compatibility
 @app.route("/dl")
 @app.route("/dl/<reel>")
 def direct_dl(reel=None):
     raw_key = get_api_key_from_request()
     if reel:
-        if reel.upper() in ("REEL_ID", "REELID", "ID", "REEL_SHORTCODE"):
-            return _show_status(raw_key)
-        return redirect(f"/api?key={raw_key}&url=https://www.instagram.com/reel/{reel}/")
+        return redirect(f"/?key={raw_key}&reel={reel}")
     url = request.args.get("url")
     if url:
-        return redirect(f"/api?key={raw_key}&url={url}")
+        return redirect(f"/?key={raw_key}&url={url}")
     return _show_status(raw_key)
 
 
