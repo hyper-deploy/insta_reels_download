@@ -16,9 +16,12 @@ MONGO_URI = os.environ.get(
 )
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "admin123")
 SECRET_KEY = os.environ.get("SECRET_KEY", "change-this-secret-key-12345")
+BASE_URL = os.environ.get("BASE_URL", "https://k5j.onrender.com")
 
 app = Flask(__name__)
 app.secret_key = SECRET_KEY
+app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(days=30)
+app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 
 client = MongoClient(MONGO_URI)
 db = client.get_default_database()
@@ -68,64 +71,118 @@ def check_daily_quota(key, limit):
 
 
 def get_api_key_from_request():
-    """হেডার অথবা URL query (?key= / ?api_key= / ?apikey=) থেকে key নেয়।"""
-    return (
+    k = (
         request.headers.get("X-API-Key")
         or request.args.get("key")
         or request.args.get("api_key")
         or request.args.get("apikey")
         or ""
-    ).strip()
+    )
+    if not k and request.method == "POST":
+        payload = request.get_json(silent=True) or {}
+        k = payload.get("key") or payload.get("api_key") or ""
+    return (k or "").strip()
 
 
 def resolve_reel_url():
+    if request.method == "POST":
+        payload = request.get_json(silent=True) or {}
+        u = (payload.get("url") or "").strip()
+        if u:
+            return u
     url = (request.args.get("url") or "").strip()
-    if not url:
-        reel = (request.args.get("reel") or "").strip()
-        if reel:
-            url = f"https://www.instagram.com/reel/{reel}/"
-    if not url and request.view_args and request.view_args.get("reel"):
-        url = f"https://www.instagram.com/reel/{request.view_args['reel']}/"
-    return url
+    if url:
+        return url
+    reel = (request.args.get("reel") or "").strip()
+    if not reel and request.view_args:
+        reel = request.view_args.get("reel") or ""
+    if reel:
+        return f"https://www.instagram.com/reel/{reel}/"
+    return ""
 
 
 # ============================================================
 # HTML TEMPLATES
 # ============================================================
+COMMON_STYLE = """
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<script src="https://cdn.tailwindcss.com"></script>
+<style>
+  html, body { width:100%; max-width:100%; overflow-x:hidden; box-sizing:border-box; }
+  *, *::before, *::after { box-sizing:border-box; }
+</style>
+"""
+
 BASE_NAV = """
-<nav class="sticky top-0 z-50 bg-black/40 backdrop-blur-xl border-b border-white/10">
-  <div class="max-w-6xl mx-auto px-6 py-4 flex items-center justify-between">
-    <div class="flex items-center gap-2">
-      <span class="text-2xl">📸</span>
-      <span class="font-bold text-lg">Reel API</span>
+<nav class="sticky top-0 z-50 bg-black/50 backdrop-blur-xl border-b border-white/10">
+  <div class="w-full max-w-4xl mx-auto px-3 py-2.5 flex items-center justify-between gap-2">
+    <div class="flex items-center gap-1.5 shrink-0">
+      <span class="text-xl">📸</span>
+      <span class="font-bold text-sm sm:text-base">Reel API</span>
     </div>
-    <div class="flex gap-3 text-sm">
-      <a href="{{ url_for('dashboard') }}" class="px-4 py-2 rounded-lg {{ 'bg-gradient-to-r from-purple-600 to-pink-600 font-semibold' if active_page=='dash' else 'bg-white/10 hover:bg-white/20' }}">Dashboard</a>
-      <a href="{{ url_for('admin') }}" class="px-4 py-2 rounded-lg bg-gradient-to-r from-amber-500 to-orange-600 font-semibold">⚙️ Admin Panel</a>
-      <a href="{{ url_for('logout') }}" class="px-4 py-2 rounded-lg bg-white/10 hover:bg-white/20">Logout</a>
+    <div class="flex items-center gap-1.5 sm:gap-2 text-xs sm:text-sm flex-wrap justify-end">
+      <a href="{{ url_for('dashboard') }}"
+         class="px-2.5 py-1.5 rounded-lg {{ 'bg-gradient-to-r from-purple-600 to-pink-600 font-semibold' if active_page=='dash' else 'bg-white/10' }}">
+        Dashboard
+      </a>
+      <a href="{{ url_for('admin') }}"
+         class="px-2.5 py-1.5 rounded-lg bg-gradient-to-r from-amber-500 to-orange-600 font-semibold">
+        ⚙️ Admin
+      </a>
+      <a href="{{ url_for('logout') }}" class="px-2.5 py-1.5 rounded-lg bg-white/10">Logout</a>
     </div>
   </div>
 </nav>
 """
 
+COPY_SCRIPT = """
+<script>
+function copyText(elId, btn) {
+  const el = document.getElementById(elId);
+  const text = (el.innerText || el.textContent || '').trim();
+  const done = () => {
+    const orig = btn.innerText;
+    btn.innerText = '✅ Copied';
+    setTimeout(() => btn.innerText = orig, 1500);
+  };
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(done).catch(() => fallbackCopy(text, done));
+  } else {
+    fallbackCopy(text, done);
+  }
+}
+function fallbackCopy(text, done) {
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.select();
+  try { document.execCommand('copy'); done(); } catch (e) { alert('Copy failed'); }
+  document.body.removeChild(ta);
+}
+</script>
+"""
+
 LOGIN_HTML = """
 <!DOCTYPE html>
-<html>
-<head><title>Login</title><script src="https://cdn.tailwindcss.com"></script></head>
-<body class="min-h-screen bg-gradient-to-br from-slate-900 via-purple-900 to-slate-900 flex items-center justify-center p-4">
-  <div class="w-full max-w-md">
-    <div class="bg-white/10 backdrop-blur-xl rounded-3xl p-8 shadow-2xl border border-white/20">
-      <h1 class="text-3xl font-bold text-white text-center mb-2">🔐 Admin Login</h1>
-      <p class="text-slate-300 text-center mb-6 text-sm">Instagram Reels API</p>
+<html lang="bn">
+<head><title>Login</title>""" + COMMON_STYLE + """</head>
+<body class="min-h-screen w-full bg-gradient-to-br from-slate-900 via-purple-900 to-slate-900 flex items-center justify-center px-4 py-6 text-white">
+  <div class="w-full max-w-sm">
+    <div class="bg-white/10 backdrop-blur-xl rounded-3xl p-6 shadow-2xl border border-white/20">
+      <h1 class="text-2xl font-bold text-center mb-1">🔐 Admin Login</h1>
+      <p class="text-slate-300 text-center mb-5 text-xs">Instagram Reels API</p>
       {% with messages = get_flashed_messages(with_categories=true) %}
         {% for cat, msg in messages %}
-          <div class="mb-4 p-3 rounded-lg text-sm bg-red-500/20 text-red-200 border border-red-500/30">{{ msg }}</div>
+          <div class="mb-3 p-2.5 rounded-lg text-xs bg-red-500/20 text-red-200 border border-red-500/30">{{ msg }}</div>
         {% endfor %}
       {% endwith %}
-      <form method="POST" class="space-y-4">
+      <form method="POST" class="space-y-3">
         <input type="password" name="password" required placeholder="Enter password"
-          class="w-full px-4 py-3 rounded-xl bg-white/10 border border-white/20 text-white placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-purple-500">
-        <button type="submit" class="w-full py-3 rounded-xl bg-gradient-to-r from-purple-600 to-pink-600 text-white font-semibold hover:opacity-90 transition">Login</button>
+          class="w-full min-w-0 px-3.5 py-2.5 rounded-xl bg-white/10 border border-white/20 text-white placeholder-slate-400 text-sm focus:outline-none focus:ring-2 focus:ring-purple-500">
+        <button type="submit" class="w-full py-2.5 rounded-xl bg-gradient-to-r from-purple-600 to-pink-600 text-white font-semibold text-sm">Login</button>
       </form>
     </div>
   </div>
@@ -135,135 +192,216 @@ LOGIN_HTML = """
 
 DASHBOARD_HTML = """
 <!DOCTYPE html>
-<html>
-<head><title>Dashboard</title><script src="https://cdn.tailwindcss.com"></script></head>
-<body class="min-h-screen bg-gradient-to-br from-slate-900 via-purple-900 to-slate-900 text-white">
+<html lang="bn">
+<head><title>Dashboard</title>""" + COMMON_STYLE + """</head>
+<body class="min-h-screen w-full bg-gradient-to-br from-slate-900 via-purple-900 to-slate-900 text-white">
   {{ nav|safe }}
-  <main class="max-w-6xl mx-auto px-6 py-10">
+  <main class="w-full max-w-4xl mx-auto px-3 sm:px-6 py-5 sm:py-8">
+
     {% with messages = get_flashed_messages(with_categories=true) %}
       {% for cat, msg in messages %}
-        <div class="mb-4 p-4 rounded-xl text-sm break-all
-          {% if cat=='key' %}bg-emerald-500/30 text-emerald-100 border-2 border-emerald-400 font-medium
-          {% elif cat=='error' %}bg-red-500/20 text-red-200 border border-red-500/30
-          {% else %}bg-blue-500/20 text-blue-200 border border-blue-500/30{% endif %}">{{ msg }}</div>
+        <div class="mb-3 p-3 rounded-xl text-xs sm:text-sm break-all
+          {% if cat=='error' %}bg-red-500/20 text-red-200 border border-red-500/30
+          {% else %}bg-emerald-500/20 text-emerald-200 border border-emerald-500/30{% endif %}">
+          {{ msg }}
+        </div>
       {% endfor %}
     {% endwith %}
 
-    <div class="flex items-center justify-between mb-8">
-      <div>
-        <h1 class="text-3xl font-bold mb-1">API Key Manager</h1>
-        <p class="text-slate-300">Generate, view, and revoke API keys</p>
+    <!-- ===== NEW KEY DISPLAY (persistent until dismiss) ===== -->
+    {% if new_key %}
+    <div class="bg-gradient-to-br from-emerald-500/25 to-teal-500/15 border-2 border-emerald-400 rounded-2xl p-4 sm:p-5 mb-5">
+      <div class="flex items-start justify-between gap-2 mb-2.5">
+        <div>
+          <h3 class="font-bold text-emerald-100 text-sm sm:text-base">🎉 Your New API Key</h3>
+          <p class="text-[11px] text-emerald-100/70 mt-0.5">এখনই কপি করে সংরক্ষণ করুন — Dismiss করলে আর দেখাবে না</p>
+        </div>
+        <form method="POST" action="{{ url_for('dismiss_key') }}">
+          <button type="submit" class="text-[11px] px-2.5 py-1 rounded-lg bg-black/40 text-emerald-100 border border-emerald-400/40 shrink-0">✕ Dismiss</button>
+        </form>
       </div>
-      <div class="bg-white/10 rounded-xl px-5 py-3 border border-white/20 text-sm">Sessions configured: <b>{{ sessions_count }}</b></div>
+      <div class="flex flex-col sm:flex-row items-stretch gap-2">
+        <code id="new-key-val" class="flex-1 bg-black/50 rounded-lg p-2.5 text-[11px] sm:text-xs font-mono text-emerald-100 break-all">{% raw %}{% endraw %}{{ new_key }}</code>
+        <button onclick="copyText('new-key-val', this)"
+          class="shrink-0 px-4 py-2.5 rounded-lg bg-emerald-500 hover:bg-emerald-600 text-white text-xs font-bold">
+          📋 Copy Key
+        </button>
+      </div>
+    </div>
+    {% endif %}
+
+    <div class="flex flex-wrap items-center justify-between gap-2 mb-5">
+      <div>
+        <h1 class="text-xl sm:text-2xl font-bold">API Key Manager</h1>
+        <p class="text-slate-300 text-xs sm:text-sm">Generate, view, and delete API keys</p>
+      </div>
+      <div class="bg-white/10 rounded-xl px-3 py-2 border border-white/20 text-xs">Sessions: <b>{{ sessions_count }}</b></div>
     </div>
 
-    <div class="bg-white/10 backdrop-blur-xl rounded-2xl p-6 border border-white/20 mb-8">
-      <h2 class="text-xl font-semibold mb-4">➕ Generate New API Key</h2>
-      <form method="POST" action="{{ url_for('generate') }}" class="grid md:grid-cols-3 gap-4">
-        <div>
-          <label class="block text-sm text-slate-300 mb-2">Expiry (days)</label>
-          <input type="number" name="expiry_days" value="0" min="0" step="1" class="w-full px-4 py-3 rounded-xl bg-white/10 border border-white/20 text-white">
-          <p class="text-xs text-slate-400 mt-1">0 = Permanent • যেকোনো সংখ্যা = সেই দিন</p>
+    <!-- Generate Form -->
+    <div class="bg-white/10 backdrop-blur-xl rounded-2xl p-4 sm:p-5 border border-white/20 mb-5">
+      <h2 class="text-base sm:text-lg font-semibold mb-3">➕ Generate New API Key</h2>
+      <form method="POST" action="{{ url_for('generate') }}" class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+        <div class="min-w-0">
+          <label class="block text-xs text-slate-300 mb-1">Expiry (days)</label>
+          <input type="number" name="expiry_days" value="0" min="0" step="1"
+            class="w-full min-w-0 px-3 py-2.5 rounded-xl bg-white/10 border border-white/20 text-white text-sm">
+          <p class="text-[11px] text-slate-400 mt-1">0 = Permanent • যেকোনো সংখ্যা = সেই দিন</p>
         </div>
-        <div>
-          <label class="block text-sm text-slate-300 mb-2">Daily Download Limit</label>
-          <input type="number" name="daily_limit" value="0" min="0" step="1" class="w-full px-4 py-3 rounded-xl bg-white/10 border border-white/20 text-white">
-          <p class="text-xs text-slate-400 mt-1">0 = Unlimited • 500 = 500/day (midnight reset)</p>
+        <div class="min-w-0">
+          <label class="block text-xs text-slate-300 mb-1">Daily Download Limit</label>
+          <input type="number" name="daily_limit" value="0" min="0" step="1"
+            class="w-full min-w-0 px-3 py-2.5 rounded-xl bg-white/10 border border-white/20 text-white text-sm">
+          <p class="text-[11px] text-slate-400 mt-1">0 = Unlimited • 500 = 500/day</p>
         </div>
-        <div class="flex items-end">
-          <button type="submit" class="w-full py-3 rounded-xl bg-gradient-to-r from-purple-600 to-pink-600 font-semibold hover:opacity-90">Generate Key</button>
+        <div class="flex items-end min-w-0">
+          <button type="submit" class="w-full py-2.5 rounded-xl bg-gradient-to-r from-purple-600 to-pink-600 font-semibold text-sm">Generate Key</button>
         </div>
       </form>
     </div>
 
-    <div class="bg-white/10 backdrop-blur-xl rounded-2xl p-6 border border-white/20 mb-8">
-      <h2 class="text-xl font-semibold mb-4">🔑 Active API Keys</h2>
+    <!-- Active Keys -->
+    <div class="bg-white/10 backdrop-blur-xl rounded-2xl p-4 sm:p-5 border border-white/20 mb-5">
+      <h2 class="text-base sm:text-lg font-semibold mb-3">🔑 Active API Keys</h2>
       {% if keys %}
-        <div class="space-y-3">
+        <div class="space-y-2.5">
           {% for k in keys %}
-          <div class="bg-black/30 rounded-xl p-4 flex items-center justify-between">
-            <div>
-              <div class="font-mono text-sm">{{ k['key_preview'] }}</div>
-              <div class="text-xs text-slate-400 mt-1">
+          <div class="bg-black/30 rounded-xl p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+            <div class="min-w-0 flex-1">
+              <div class="font-mono text-xs sm:text-sm break-all">{{ k['key_preview'] }}</div>
+              <div class="text-[11px] text-slate-400 mt-1">
                 Limit: {% if k['daily_limit'] == 0 %}Unlimited{% else %}{{ k['daily_limit'] }}/day{% endif %}
                 • {% if k['expires_at'] %}Expires {{ k['expires_at'].strftime('%Y-%m-%d') }}{% else %}Permanent{% endif %}
               </div>
             </div>
-            <form method="POST" action="{{ url_for('delete_key', oid=k['_id']|string) }}" onsubmit="return confirm('Delete this key?')">
-              <button class="px-3 py-1 rounded-lg bg-red-500/20 text-red-200 text-sm hover:bg-red-500/30">Delete</button>
+            <form method="POST" action="{{ url_for('delete_key', oid=k['_id']|string) }}" class="shrink-0">
+              <button type="submit" class="w-full sm:w-auto px-3 py-1.5 rounded-lg bg-red-500/25 text-red-200 text-xs font-medium border border-red-400/30">Delete</button>
             </form>
           </div>
           {% endfor %}
         </div>
       {% else %}
-        <p class="text-slate-400">No API keys yet.</p>
+        <p class="text-slate-400 text-xs sm:text-sm">No API keys yet.</p>
       {% endif %}
     </div>
 
-    <div class="bg-white/10 backdrop-blur-xl rounded-2xl p-6 border border-white/20">
-      <h2 class="text-xl font-semibold mb-3">📘 Direct Link Usage (Key in URL)</h2>
-      <pre class="bg-black/40 rounded-xl p-4 text-xs overflow-x-auto text-emerald-200">https://YOUR-APP.onrender.com/dl/REEL_ID?key=YOUR_API_KEY
+    <!-- ===== SETUP & USAGE (with copy buttons) ===== -->
+    <div class="bg-white/10 backdrop-blur-xl rounded-2xl p-4 sm:p-5 border border-white/20">
+      <h2 class="text-base sm:text-lg font-semibold mb-1">🚀 API Setup & Usage</h2>
+      <p class="text-[11px] text-slate-400 mb-3">{% if new_key %}নতুন key স্বয়ংক্রিয়ভাবে বসানো আছে 👇{% else %}নিচে <code>YOUR_API_KEY</code>-এর জায়গায় আপনার key বসান{% endif %}</p>
 
-উদাহরণ:
-https://k5j.onrender.com/dl/DaXXXXXX/?key=ig_xxxxxxxxxxxx</pre>
-      <p class="text-slate-300 text-sm mt-3">ব্রাউজারে এই লিংক খুললেই সরাসরি ভিডিও ডাউনলোড/ওপেন হবে।</p>
+      {% set K = new_key if new_key else 'YOUR_API_KEY' %}
+
+      <!-- 1. Direct Link -->
+      <div class="mb-4">
+        <div class="flex items-center justify-between mb-1.5">
+          <span class="text-xs font-semibold text-slate-200">1️⃣ Direct Link (ব্রাউজারে খুললেই ভিডিও)</span>
+          <button onclick="copyText('setup-link', this)" class="px-2.5 py-1 rounded-lg bg-purple-600 text-white text-[11px] font-medium">Copy</button>
+        </div>
+        <pre id="setup-link" class="bg-black/40 rounded-lg p-2.5 text-[11px] sm:text-xs text-emerald-200 overflow-x-auto whitespace-pre-wrap break-all">{{ BASE_URL }}/dl/REEL_ID?key={{ K }}</pre>
+      </div>
+
+      <!-- 2. cURL -->
+      <div class="mb-4">
+        <div class="flex items-center justify-between mb-1.5">
+          <span class="text-xs font-semibold text-slate-200">2️⃣ cURL (JSON response)</span>
+          <button onclick="copyText('setup-curl', this)" class="px-2.5 py-1 rounded-lg bg-purple-600 text-white text-[11px] font-medium">Copy</button>
+        </div>
+        <pre id="setup-curl" class="bg-black/40 rounded-lg p-2.5 text-[11px] sm:text-xs text-emerald-200 overflow-x-auto whitespace-pre-wrap break-all">curl -X GET "{{ BASE_URL }}/api/download?url=https://www.instagram.com/reel/REEL_ID/" \
+  -H "X-API-Key: {{ K }}"</pre>
+      </div>
+
+      <!-- 3. Python script -->
+      <div>
+        <div class="flex items-center justify-between mb-1.5">
+          <span class="text-xs font-semibold text-slate-200">3️⃣ Python script (রিল ডাউনলোড)</span>
+          <button onclick="copyText('setup-py', this)" class="px-2.5 py-1 rounded-lg bg-purple-600 text-white text-[11px] font-medium">Copy</button>
+        </div>
+        <pre id="setup-py" class="bg-black/40 rounded-lg p-2.5 text-[11px] sm:text-xs text-emerald-200 overflow-x-auto whitespace-pre-wrap break-all">import requests
+
+API_KEY = "{{ K }}"
+REEL_URL = "https://www.instagram.com/reel/REEL_ID/"
+
+r = requests.get(
+    "{{ BASE_URL }}/api/download",
+    params={"url": REEL_URL},
+    headers={"X-API-Key": API_KEY},
+    timeout=90,
+)
+data = r.json()
+if data.get("success"):
+    video = requests.get(data["download_url"], timeout=90)
+    with open("reel.mp4", "wb") as f:
+        f.write(video.content)
+    print("✅ Downloaded: reel.mp4")
+else:
+    print("❌ Error:", data)</pre>
+      </div>
     </div>
   </main>
+  """ + COPY_SCRIPT + """
 </body>
 </html>
 """
 
 ADMIN_HTML = """
 <!DOCTYPE html>
-<html>
-<head><title>Admin Panel</title><script src="https://cdn.tailwindcss.com"></script></head>
-<body class="min-h-screen bg-gradient-to-br from-slate-900 via-purple-900 to-slate-900 text-white">
+<html lang="bn">
+<head><title>Admin Panel</title>""" + COMMON_STYLE + """</head>
+<body class="min-h-screen w-full bg-gradient-to-br from-slate-900 via-purple-900 to-slate-900 text-white">
   {{ nav|safe }}
-  <main class="max-w-6xl mx-auto px-6 py-10">
+  <main class="w-full max-w-4xl mx-auto px-3 sm:px-6 py-5 sm:py-8">
+
     {% with messages = get_flashed_messages(with_categories=true) %}
       {% for cat, msg in messages %}
-        <div class="mb-4 p-4 rounded-xl text-sm {% if cat=='error' %}bg-red-500/20 text-red-200 border border-red-500/30{% else %}bg-emerald-500/20 text-emerald-200 border border-emerald-500/30{% endif %}">{{ msg }}</div>
+        <div class="mb-3 p-3 rounded-xl text-xs sm:text-sm
+          {% if cat=='error' %}bg-red-500/20 text-red-200 border border-red-500/30
+          {% else %}bg-emerald-500/20 text-emerald-200 border border-emerald-500/30{% endif %}">
+          {{ msg }}
+        </div>
       {% endfor %}
     {% endwith %}
 
-    <h1 class="text-3xl font-bold mb-2">Instagram Session Manager</h1>
-    <p class="text-slate-300 mb-8">Session IDs MongoDB-তে সেভ হয়।</p>
+    <h1 class="text-xl sm:text-2xl font-bold mb-1">Instagram Session Manager</h1>
+    <p class="text-slate-300 text-xs sm:text-sm mb-5">Session IDs MongoDB-তে সেভ হয়।</p>
 
-    <div class="bg-white/10 backdrop-blur-xl rounded-2xl p-6 border border-white/20 mb-8">
-      <h2 class="text-xl font-semibold mb-4">➕ Add Session ID</h2>
-      <form method="POST" action="{{ url_for('add_session') }}" class="space-y-4">
-        <div class="grid md:grid-cols-2 gap-4">
-          <div>
-            <label class="block text-sm text-slate-300 mb-2">Label (optional)</label>
-            <input type="text" name="label" placeholder="e.g. account_1" class="w-full px-4 py-3 rounded-xl bg-white/10 border border-white/20 text-white">
+    <div class="bg-white/10 backdrop-blur-xl rounded-2xl p-4 sm:p-5 border border-white/20 mb-5">
+      <h2 class="text-base sm:text-lg font-semibold mb-3">➕ Add Session ID</h2>
+      <form method="POST" action="{{ url_for('add_session') }}" class="space-y-3">
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div class="min-w-0">
+            <label class="block text-xs text-slate-300 mb-1">Label (optional)</label>
+            <input type="text" name="label" placeholder="e.g. account_1"
+              class="w-full min-w-0 px-3 py-2.5 rounded-xl bg-white/10 border border-white/20 text-white text-sm placeholder-slate-500">
           </div>
-          <div>
-            <label class="block text-sm text-slate-300 mb-2">Session ID (required)</label>
-            <input type="text" name="sessionid" required placeholder="paste sessionid cookie value" class="w-full px-4 py-3 rounded-xl bg-white/10 border border-white/20 text-white">
+          <div class="min-w-0">
+            <label class="block text-xs text-slate-300 mb-1">Session ID (required)</label>
+            <input type="text" name="sessionid" required placeholder="paste sessionid cookie"
+              class="w-full min-w-0 px-3 py-2.5 rounded-xl bg-white/10 border border-white/20 text-white text-sm placeholder-slate-500">
           </div>
         </div>
-        <button type="submit" class="px-6 py-3 rounded-xl bg-gradient-to-r from-purple-600 to-pink-600 font-semibold">💾 Save Session</button>
+        <button type="submit" class="w-full sm:w-auto px-5 py-2.5 rounded-xl bg-gradient-to-r from-purple-600 to-pink-600 font-semibold text-sm">💾 Save Session</button>
       </form>
     </div>
 
-    <div class="bg-white/10 backdrop-blur-xl rounded-2xl p-6 border border-white/20">
-      <h2 class="text-xl font-semibold mb-4">📋 Saved Sessions ({{ sessions|length }})</h2>
+    <div class="bg-white/10 backdrop-blur-xl rounded-2xl p-4 sm:p-5 border border-white/20">
+      <h2 class="text-base sm:text-lg font-semibold mb-3">📋 Saved Sessions ({{ sessions|length }})</h2>
       {% if sessions %}
-        <div class="space-y-3">
+        <div class="space-y-2.5">
           {% for s in sessions %}
-          <div class="bg-black/30 rounded-xl p-4 flex items-center justify-between gap-4">
+          <div class="bg-black/30 rounded-xl p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
             <div class="min-w-0 flex-1">
-              <div class="font-semibold">{{ s.get('label') or "Session" }}</div>
-              <div class="text-xs text-slate-400 font-mono truncate">{{ s['sessionid'][:60] }}...</div>
+              <div class="font-semibold text-sm">{{ s.get('label') or "Session" }}</div>
+              <div class="text-[11px] text-slate-400 font-mono break-all">{{ s['sessionid'][:70] }}...</div>
             </div>
-            <form method="POST" action="{{ url_for('delete_session', oid=s['_id']|string) }}" onsubmit="return confirm('Delete this session?')">
-              <button class="px-3 py-1 rounded-lg bg-red-500/20 text-red-200 text-sm hover:bg-red-500/30">Delete</button>
+            <form method="POST" action="{{ url_for('delete_session', oid=s['_id']|string) }}" class="shrink-0">
+              <button type="submit" class="w-full sm:w-auto px-3 py-1.5 rounded-lg bg-red-500/25 text-red-200 text-xs font-medium border border-red-400/30">Delete</button>
             </form>
           </div>
           {% endfor %}
         </div>
       {% else %}
-        <p class="text-slate-400">No session IDs saved yet.</p>
+        <p class="text-slate-400 text-xs sm:text-sm">No session IDs saved yet.</p>
       {% endif %}
     </div>
   </main>
@@ -282,9 +420,12 @@ def render(page_html, active_page, **ctx):
 # ============================================================
 @app.route("/login", methods=["GET", "POST"])
 def login():
+    if request.method == "GET" and session.get("logged_in"):
+        return redirect(url_for("dashboard"))
     if request.method == "POST":
         if request.form.get("password") == ADMIN_PASSWORD:
             session["logged_in"] = True
+            session.permanent = True
             return redirect(url_for("dashboard"))
         flash("Wrong password", "error")
     return render_template_string(LOGIN_HTML)
@@ -297,14 +438,21 @@ def logout():
 
 
 # ============================================================
-# DASHBOARD & ADMIN
+# DASHBOARD
 # ============================================================
 @app.route("/")
 @login_required
 def dashboard():
     keys = list(api_keys_col.find().sort("created_at", -1))
     sessions_count = sessions_col.count_documents({})
-    return render(DASHBOARD_HTML, "dash", keys=keys, sessions_count=sessions_count)
+    new_key = session.get("new_key")   # persists until dismiss
+    return render(
+        DASHBOARD_HTML, "dash",
+        keys=keys,
+        sessions_count=sessions_count,
+        new_key=new_key,
+        BASE_URL=BASE_URL,
+    )
 
 
 @app.route("/generate", methods=["POST"])
@@ -322,6 +470,7 @@ def generate():
 
     expires = None if expiry_days == 0 else datetime.utcnow() + timedelta(days=expiry_days)
     raw = "ig_" + secrets.token_urlsafe(32)
+
     api_keys_col.insert_one({
         "key_hash": hash_key(raw),
         "key_preview": raw[:14] + "..." + raw[-4:],
@@ -330,9 +479,21 @@ def generate():
         "active": True,
         "created_at": datetime.utcnow(),
     })
+
+    # Save raw key in session so it stays visible across reloads
+    session["new_key"] = raw
+
     expiry_label = "Permanent" if expiry_days == 0 else f"{expiry_days} day(s)"
     limit_label = "Unlimited" if limit == 0 else f"{limit}/day"
-    flash(f"🔑 New API Key (SAVE NOW): {raw} [Expiry: {expiry_label} • Limit: {limit_label}]", "key")
+    flash(f"✅ API Key generated [{expiry_label} • {limit_label}]", "success")
+    return redirect(url_for("dashboard"))
+
+
+@app.route("/key/dismiss", methods=["POST"])
+@login_required
+def dismiss_key():
+    session.pop("new_key", None)
+    flash("New key dismissed", "success")
     return redirect(url_for("dashboard"))
 
 
@@ -340,13 +501,21 @@ def generate():
 @login_required
 def delete_key(oid):
     try:
-        api_keys_col.delete_one({"_id": ObjectId(oid)})
-    except Exception:
-        pass
-    flash("API key deleted", "success")
+        oid_obj = ObjectId(oid)
+        res = api_keys_col.delete_one({"_id": oid_obj})
+        quotas_col.delete_many({"key_id": str(oid_obj)})
+        if res.deleted_count:
+            flash("API Key deleted ✅", "success")
+        else:
+            flash("API Key not found", "error")
+    except Exception as e:
+        flash(f"Delete failed: {e}", "error")
     return redirect(url_for("dashboard"))
 
 
+# ============================================================
+# ADMIN PANEL
+# ============================================================
 @app.route("/admin")
 @login_required
 def admin():
@@ -371,15 +540,18 @@ def add_session():
 @login_required
 def delete_session(oid):
     try:
-        sessions_col.delete_one({"_id": ObjectId(oid)})
-    except Exception:
-        pass
-    flash("Session deleted", "success")
+        res = sessions_col.delete_one({"_id": ObjectId(oid)})
+        if res.deleted_count:
+            flash("Session deleted ✅", "success")
+        else:
+            flash("Session not found", "error")
+    except Exception as e:
+        flash(f"Delete failed: {e}", "error")
     return redirect(url_for("admin"))
 
 
 # ============================================================
-# PUBLIC API (key in header OR query)
+# PUBLIC API
 # ============================================================
 def _process_request(redirect_to_file=False):
     raw_key = get_api_key_from_request()
@@ -416,12 +588,6 @@ def _process_request(redirect_to_file=False):
 
 @app.route("/api/download", methods=["GET", "POST"])
 def api_download():
-    # POST support: url/key from json
-    if request.method == "POST":
-        payload = request.get_json(silent=True) or {}
-        if payload.get("url"):
-            request.args = request.args.copy()
-        return _process_request(redirect_to_file=False)
     return _process_request(redirect_to_file=False)
 
 
