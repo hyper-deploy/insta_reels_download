@@ -1,4 +1,5 @@
 flask
 pymongo==4.6.1
-yt-dlp
+httpx
+yt-dlp[default,curl-cffi]
 gunicorn
