@@ -8,7 +8,7 @@ from bson.objectid import ObjectId
 import yt_dlp
 
 # ============================================================
-# CONFIG (MongoDB লিংক সরাসরি যুক্ত)
+# CONFIG
 # ============================================================
 MONGO_URI = os.environ.get(
     "MONGO_URI",
@@ -21,12 +21,11 @@ app = Flask(__name__)
 app.secret_key = SECRET_KEY
 
 client = MongoClient(MONGO_URI)
-db = client.get_default_database()  # URI-তে /reelapi থাকায় এটাই ব্যবহৃত হবে
+db = client.get_default_database()
 sessions_col = db["sessions"]
 api_keys_col = db["api_keys"]
 quotas_col = db["quotas"]
 
-# পুরনো quota ডকুমেন্ট ২ দিন পর অটো ডিলিট হবে
 try:
     quotas_col.create_index("expires_at", expireAfterSeconds=0)
 except Exception:
@@ -50,13 +49,9 @@ def login_required(f):
 
 
 def check_daily_quota(key, limit):
-    """MongoDB দিয়ে দৈনিক লিমিট চেক ও ইনক্রিমেন্ট (বাংলাদেশ সময় রাত ১২টায় রিসেট)।"""
     if limit == 0:
         return True, None
-
-    # UTC+6 (BD time) অনুযায়ী আজকের তারিখ
     today = (datetime.utcnow() + timedelta(hours=6)).strftime("%Y-%m-%d")
-
     doc = quotas_col.find_one_and_update(
         {"key_id": str(key["_id"]), "date": today},
         {
@@ -72,6 +67,28 @@ def check_daily_quota(key, limit):
     return True, limit - used
 
 
+def get_api_key_from_request():
+    """হেডার অথবা URL query (?key= / ?api_key= / ?apikey=) থেকে key নেয়।"""
+    return (
+        request.headers.get("X-API-Key")
+        or request.args.get("key")
+        or request.args.get("api_key")
+        or request.args.get("apikey")
+        or ""
+    ).strip()
+
+
+def resolve_reel_url():
+    url = (request.args.get("url") or "").strip()
+    if not url:
+        reel = (request.args.get("reel") or "").strip()
+        if reel:
+            url = f"https://www.instagram.com/reel/{reel}/"
+    if not url and request.view_args and request.view_args.get("reel"):
+        url = f"https://www.instagram.com/reel/{request.view_args['reel']}/"
+    return url
+
+
 # ============================================================
 # HTML TEMPLATES
 # ============================================================
@@ -83,14 +100,8 @@ BASE_NAV = """
       <span class="font-bold text-lg">Reel API</span>
     </div>
     <div class="flex gap-3 text-sm">
-      <a href="{{ url_for('dashboard') }}"
-         class="px-4 py-2 rounded-lg {{ 'bg-gradient-to-r from-purple-600 to-pink-600 font-semibold' if active_page=='dash' else 'bg-white/10 hover:bg-white/20' }}">
-        Dashboard
-      </a>
-      <a href="{{ url_for('admin') }}"
-         class="px-4 py-2 rounded-lg bg-gradient-to-r from-amber-500 to-orange-600 font-semibold">
-        ⚙️ Admin Panel
-      </a>
+      <a href="{{ url_for('dashboard') }}" class="px-4 py-2 rounded-lg {{ 'bg-gradient-to-r from-purple-600 to-pink-600 font-semibold' if active_page=='dash' else 'bg-white/10 hover:bg-white/20' }}">Dashboard</a>
+      <a href="{{ url_for('admin') }}" class="px-4 py-2 rounded-lg bg-gradient-to-r from-amber-500 to-orange-600 font-semibold">⚙️ Admin Panel</a>
       <a href="{{ url_for('logout') }}" class="px-4 py-2 rounded-lg bg-white/10 hover:bg-white/20">Logout</a>
     </div>
   </div>
@@ -114,9 +125,7 @@ LOGIN_HTML = """
       <form method="POST" class="space-y-4">
         <input type="password" name="password" required placeholder="Enter password"
           class="w-full px-4 py-3 rounded-xl bg-white/10 border border-white/20 text-white placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-purple-500">
-        <button type="submit" class="w-full py-3 rounded-xl bg-gradient-to-r from-purple-600 to-pink-600 text-white font-semibold hover:opacity-90 transition">
-          Login
-        </button>
+        <button type="submit" class="w-full py-3 rounded-xl bg-gradient-to-r from-purple-600 to-pink-600 text-white font-semibold hover:opacity-90 transition">Login</button>
       </form>
     </div>
   </div>
@@ -136,9 +145,7 @@ DASHBOARD_HTML = """
         <div class="mb-4 p-4 rounded-xl text-sm break-all
           {% if cat=='key' %}bg-emerald-500/30 text-emerald-100 border-2 border-emerald-400 font-medium
           {% elif cat=='error' %}bg-red-500/20 text-red-200 border border-red-500/30
-          {% else %}bg-blue-500/20 text-blue-200 border border-blue-500/30{% endif %}">
-          {{ msg }}
-        </div>
+          {% else %}bg-blue-500/20 text-blue-200 border border-blue-500/30{% endif %}">{{ msg }}</div>
       {% endfor %}
     {% endwith %}
 
@@ -147,9 +154,7 @@ DASHBOARD_HTML = """
         <h1 class="text-3xl font-bold mb-1">API Key Manager</h1>
         <p class="text-slate-300">Generate, view, and revoke API keys</p>
       </div>
-      <div class="bg-white/10 rounded-xl px-5 py-3 border border-white/20 text-sm">
-        Sessions configured: <b>{{ sessions_count }}</b>
-      </div>
+      <div class="bg-white/10 rounded-xl px-5 py-3 border border-white/20 text-sm">Sessions configured: <b>{{ sessions_count }}</b></div>
     </div>
 
     <div class="bg-white/10 backdrop-blur-xl rounded-2xl p-6 border border-white/20 mb-8">
@@ -157,20 +162,16 @@ DASHBOARD_HTML = """
       <form method="POST" action="{{ url_for('generate') }}" class="grid md:grid-cols-3 gap-4">
         <div>
           <label class="block text-sm text-slate-300 mb-2">Expiry (days)</label>
-          <input type="number" name="expiry_days" value="0" min="0" step="1"
-            class="w-full px-4 py-3 rounded-xl bg-white/10 border border-white/20 text-white focus:outline-none focus:ring-2 focus:ring-purple-500">
+          <input type="number" name="expiry_days" value="0" min="0" step="1" class="w-full px-4 py-3 rounded-xl bg-white/10 border border-white/20 text-white">
           <p class="text-xs text-slate-400 mt-1">0 = Permanent • যেকোনো সংখ্যা = সেই দিন</p>
         </div>
         <div>
           <label class="block text-sm text-slate-300 mb-2">Daily Download Limit</label>
-          <input type="number" name="daily_limit" value="0" min="0" step="1"
-            class="w-full px-4 py-3 rounded-xl bg-white/10 border border-white/20 text-white focus:outline-none focus:ring-2 focus:ring-purple-500">
+          <input type="number" name="daily_limit" value="0" min="0" step="1" class="w-full px-4 py-3 rounded-xl bg-white/10 border border-white/20 text-white">
           <p class="text-xs text-slate-400 mt-1">0 = Unlimited • 500 = 500/day (midnight reset)</p>
         </div>
         <div class="flex items-end">
-          <button type="submit" class="w-full py-3 rounded-xl bg-gradient-to-r from-purple-600 to-pink-600 font-semibold hover:opacity-90">
-            Generate Key
-          </button>
+          <button type="submit" class="w-full py-3 rounded-xl bg-gradient-to-r from-purple-600 to-pink-600 font-semibold hover:opacity-90">Generate Key</button>
         </div>
       </form>
     </div>
@@ -188,22 +189,24 @@ DASHBOARD_HTML = """
                 • {% if k['expires_at'] %}Expires {{ k['expires_at'].strftime('%Y-%m-%d') }}{% else %}Permanent{% endif %}
               </div>
             </div>
-            <form method="POST" action="{{ url_for('delete_key', oid=k['_id']|string) }}"
-                  onsubmit="return confirm('Delete this key?')">
+            <form method="POST" action="{{ url_for('delete_key', oid=k['_id']|string) }}" onsubmit="return confirm('Delete this key?')">
               <button class="px-3 py-1 rounded-lg bg-red-500/20 text-red-200 text-sm hover:bg-red-500/30">Delete</button>
             </form>
           </div>
           {% endfor %}
         </div>
       {% else %}
-        <p class="text-slate-400">No API keys yet. Generate one above.</p>
+        <p class="text-slate-400">No API keys yet.</p>
       {% endif %}
     </div>
 
     <div class="bg-white/10 backdrop-blur-xl rounded-2xl p-6 border border-white/20">
-      <h2 class="text-xl font-semibold mb-3">📘 API Usage</h2>
-      <pre class="bg-black/40 rounded-xl p-4 text-xs overflow-x-auto text-emerald-200">curl -X GET "https://YOUR-APP.onrender.com/api/download?url=https://www.instagram.com/reel/XXXX/" \\
-  -H "X-API-Key: ig_xxxxxxxxxxxxxxxxxxxx"</pre>
+      <h2 class="text-xl font-semibold mb-3">📘 Direct Link Usage (Key in URL)</h2>
+      <pre class="bg-black/40 rounded-xl p-4 text-xs overflow-x-auto text-emerald-200">https://YOUR-APP.onrender.com/dl/REEL_ID?key=YOUR_API_KEY
+
+উদাহরণ:
+https://k5j.onrender.com/dl/DaXXXXXX/?key=ig_xxxxxxxxxxxx</pre>
+      <p class="text-slate-300 text-sm mt-3">ব্রাউজারে এই লিংক খুললেই সরাসরি ভিডিও ডাউনলোড/ওপেন হবে।</p>
     </div>
   </main>
 </body>
@@ -219,16 +222,12 @@ ADMIN_HTML = """
   <main class="max-w-6xl mx-auto px-6 py-10">
     {% with messages = get_flashed_messages(with_categories=true) %}
       {% for cat, msg in messages %}
-        <div class="mb-4 p-4 rounded-xl text-sm
-          {% if cat=='error' %}bg-red-500/20 text-red-200 border border-red-500/30
-          {% else %}bg-emerald-500/20 text-emerald-200 border border-emerald-500/30{% endif %}">
-          {{ msg }}
-        </div>
+        <div class="mb-4 p-4 rounded-xl text-sm {% if cat=='error' %}bg-red-500/20 text-red-200 border border-red-500/30{% else %}bg-emerald-500/20 text-emerald-200 border border-emerald-500/30{% endif %}">{{ msg }}</div>
       {% endfor %}
     {% endwith %}
 
     <h1 class="text-3xl font-bold mb-2">Instagram Session Manager</h1>
-    <p class="text-slate-300 mb-8">Session IDs MongoDB-তে সেভ হয় — কোড এডিট করা লাগবে না।</p>
+    <p class="text-slate-300 mb-8">Session IDs MongoDB-তে সেভ হয়।</p>
 
     <div class="bg-white/10 backdrop-blur-xl rounded-2xl p-6 border border-white/20 mb-8">
       <h2 class="text-xl font-semibold mb-4">➕ Add Session ID</h2>
@@ -236,18 +235,14 @@ ADMIN_HTML = """
         <div class="grid md:grid-cols-2 gap-4">
           <div>
             <label class="block text-sm text-slate-300 mb-2">Label (optional)</label>
-            <input type="text" name="label" placeholder="e.g. account_1"
-              class="w-full px-4 py-3 rounded-xl bg-white/10 border border-white/20 text-white placeholder-slate-500">
+            <input type="text" name="label" placeholder="e.g. account_1" class="w-full px-4 py-3 rounded-xl bg-white/10 border border-white/20 text-white">
           </div>
           <div>
             <label class="block text-sm text-slate-300 mb-2">Session ID (required)</label>
-            <input type="text" name="sessionid" required placeholder="paste sessionid cookie value"
-              class="w-full px-4 py-3 rounded-xl bg-white/10 border border-white/20 text-white placeholder-slate-500">
+            <input type="text" name="sessionid" required placeholder="paste sessionid cookie value" class="w-full px-4 py-3 rounded-xl bg-white/10 border border-white/20 text-white">
           </div>
         </div>
-        <button type="submit" class="px-6 py-3 rounded-xl bg-gradient-to-r from-purple-600 to-pink-600 font-semibold hover:opacity-90">
-          💾 Save Session
-        </button>
+        <button type="submit" class="px-6 py-3 rounded-xl bg-gradient-to-r from-purple-600 to-pink-600 font-semibold">💾 Save Session</button>
       </form>
     </div>
 
@@ -260,17 +255,15 @@ ADMIN_HTML = """
             <div class="min-w-0 flex-1">
               <div class="font-semibold">{{ s.get('label') or "Session" }}</div>
               <div class="text-xs text-slate-400 font-mono truncate">{{ s['sessionid'][:60] }}...</div>
-              <div class="text-xs text-slate-500 mt-1">Added {{ s['created_at'].strftime('%Y-%m-%d %H:%M UTC') }}</div>
             </div>
-            <form method="POST" action="{{ url_for('delete_session', oid=s['_id']|string) }}"
-                  onsubmit="return confirm('Delete this session?')">
+            <form method="POST" action="{{ url_for('delete_session', oid=s['_id']|string) }}" onsubmit="return confirm('Delete this session?')">
               <button class="px-3 py-1 rounded-lg bg-red-500/20 text-red-200 text-sm hover:bg-red-500/30">Delete</button>
             </form>
           </div>
           {% endfor %}
         </div>
       {% else %}
-        <p class="text-slate-400">No session IDs saved yet. Add one above.</p>
+        <p class="text-slate-400">No session IDs saved yet.</p>
       {% endif %}
     </div>
   </main>
@@ -304,7 +297,7 @@ def logout():
 
 
 # ============================================================
-# DASHBOARD
+# DASHBOARD & ADMIN
 # ============================================================
 @app.route("/")
 @login_required
@@ -323,14 +316,12 @@ def generate():
     except ValueError:
         flash("Invalid number", "error")
         return redirect(url_for("dashboard"))
-
     if expiry_days < 0 or limit < 0:
         flash("Values must be 0 or positive", "error")
         return redirect(url_for("dashboard"))
 
     expires = None if expiry_days == 0 else datetime.utcnow() + timedelta(days=expiry_days)
     raw = "ig_" + secrets.token_urlsafe(32)
-
     api_keys_col.insert_one({
         "key_hash": hash_key(raw),
         "key_preview": raw[:14] + "..." + raw[-4:],
@@ -339,11 +330,9 @@ def generate():
         "active": True,
         "created_at": datetime.utcnow(),
     })
-
     expiry_label = "Permanent" if expiry_days == 0 else f"{expiry_days} day(s)"
     limit_label = "Unlimited" if limit == 0 else f"{limit}/day"
-    flash(f"🔑 New API Key (SAVE NOW): {raw} "
-          f"[Expiry: {expiry_label} • Limit: {limit_label}]", "key")
+    flash(f"🔑 New API Key (SAVE NOW): {raw} [Expiry: {expiry_label} • Limit: {limit_label}]", "key")
     return redirect(url_for("dashboard"))
 
 
@@ -358,9 +347,6 @@ def delete_key(oid):
     return redirect(url_for("dashboard"))
 
 
-# ============================================================
-# ADMIN PANEL
-# ============================================================
 @app.route("/admin")
 @login_required
 def admin():
@@ -376,11 +362,7 @@ def add_session():
     if not sid:
         flash("Session ID required", "error")
         return redirect(url_for("admin"))
-    sessions_col.insert_one({
-        "label": label,
-        "sessionid": sid,
-        "created_at": datetime.utcnow(),
-    })
+    sessions_col.insert_one({"label": label, "sessionid": sid, "created_at": datetime.utcnow()})
     flash("Session ID saved ✅", "success")
     return redirect(url_for("admin"))
 
@@ -397,11 +379,10 @@ def delete_session(oid):
 
 
 # ============================================================
-# PUBLIC API
+# PUBLIC API (key in header OR query)
 # ============================================================
-@app.route("/api/download", methods=["GET", "POST"])
-def api_download():
-    raw_key = (request.headers.get("X-API-Key") or "").strip()
+def _process_request(redirect_to_file=False):
+    raw_key = get_api_key_from_request()
     if not raw_key:
         return jsonify(error="missing_api_key"), 401
 
@@ -416,14 +397,9 @@ def api_download():
     if not allowed:
         return jsonify(error="daily_limit_exceeded", limit=key["daily_limit"]), 429
 
-    if request.method == "POST":
-        payload = request.get_json(silent=True) or {}
-        url = (payload.get("url") or "").strip()
-    else:
-        url = (request.args.get("url") or "").strip()
-
+    url = resolve_reel_url()
     if not url:
-        return jsonify(error="missing_url"), 400
+        return jsonify(error="missing_url_or_reel"), 400
 
     picked = list(sessions_col.aggregate([{"$sample": {"size": 1}}]))
     if not picked:
@@ -431,13 +407,32 @@ def api_download():
 
     try:
         direct = extract_direct_url(url, picked[0]["sessionid"])
-        return jsonify(
-            success=True,
-            download_url=direct,
-            remaining_quota=remaining,
-        )
+        if redirect_to_file:
+            return redirect(direct)
+        return jsonify(success=True, download_url=direct, remaining_quota=remaining)
     except Exception as e:
         return jsonify(error=f"extract_failed: {e}"), 500
+
+
+@app.route("/api/download", methods=["GET", "POST"])
+def api_download():
+    # POST support: url/key from json
+    if request.method == "POST":
+        payload = request.get_json(silent=True) or {}
+        if payload.get("url"):
+            request.args = request.args.copy()
+        return _process_request(redirect_to_file=False)
+    return _process_request(redirect_to_file=False)
+
+
+@app.route("/dl")
+def direct_dl_query():
+    return _process_request(redirect_to_file=True)
+
+
+@app.route("/dl/<reel>")
+def direct_dl_reel(reel):
+    return _process_request(redirect_to_file=True)
 
 
 def extract_direct_url(url, sessionid):
