@@ -1,10 +1,11 @@
-import os, secrets, hashlib, tempfile
+import os, re, secrets, hashlib, tempfile
 from datetime import datetime, timedelta
 from functools import wraps
 from flask import (Flask, request, jsonify, render_template_string,
                    redirect, url_for, session, flash)
 from pymongo import MongoClient, ReturnDocument
 from bson.objectid import ObjectId
+import httpx
 import yt_dlp
 
 # ============================================================
@@ -169,6 +170,221 @@ def _find_key(raw_key):
     if key.get("expires_at") and key["expires_at"] < datetime.utcnow():
         return key, "API key has expired."
     return key, None
+
+
+# ============================================================
+# INSTAGRAM COOKIE + EXTRACTOR
+# ============================================================
+def parse_instagram_cookies(raw_text):
+    """Accepts raw sessionid OR full cookie string; extracts sessionid, csrftoken, ds_user_id."""
+    raw_text = (raw_text or "").strip()
+    cookies = {}
+
+    if "sessionid=" in raw_text:
+        for part in raw_text.split(";"):
+            part = part.strip()
+            if "=" in part:
+                k, v = part.split("=", 1)
+                cookies[k.strip()] = v.strip()
+    else:
+        # Treat as raw sessionid
+        if raw_text:
+            cookies["sessionid"] = raw_text
+
+    return {
+        "sessionid": cookies.get("sessionid", ""),
+        "csrftoken": cookies.get("csrftoken", ""),
+        "ds_user_id": cookies.get("ds_user_id", ""),
+    }
+
+
+def get_shortcode(url):
+    m = re.search(r"instagram\.com/(?:reel|reels|p|tv)/([A-Za-z0-9_-]+)", url or "")
+    return m.group(1) if m else None
+
+
+def shortcode_to_media_id(shortcode):
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    media_id = 0
+    for ch in shortcode:
+        if ch not in alphabet:
+            raise ValueError("Invalid shortcode")
+        media_id = media_id * 64 + alphabet.index(ch)
+    return str(media_id)
+
+
+def find_video_in_media(item):
+    if not isinstance(item, dict):
+        return None
+    vv = item.get("video_versions") or []
+    if vv:
+        return vv[0].get("url")
+    for c in item.get("carousel_media") or []:
+        vv2 = c.get("video_versions") or []
+        if vv2:
+            return vv2[0].get("url")
+    return None
+
+
+def extract_via_instagram_api(shortcode, cookie_data):
+    media_id = shortcode_to_media_id(shortcode)
+    sid = cookie_data.get("sessionid", "")
+    csrf = cookie_data.get("csrftoken", "")
+    dsid = cookie_data.get("ds_user_id", "")
+
+    cookie_header = f"sessionid={sid};"
+    if csrf:
+        cookie_header += f" csrftoken={csrf};"
+    if dsid:
+        cookie_header += f" ds_user_id={dsid};"
+
+    # 1) Mobile private API (most reliable with sessionid from cloud IP)
+    mobile_headers = {
+        "User-Agent": (
+            "Instagram 219.0.0.12.117 Android (26/8.0.0; 480dpi; 1080x1920; "
+            "OnePlus; ONEPLUS A6003; OnePlus; qcom; en_US; 347321859)"
+        ),
+        "X-IG-App-ID": "936619743392459",
+        "X-Requested-With": "XMLHttpRequest",
+        "Accept": "*/*",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Cookie": cookie_header,
+    }
+
+    errors = []
+    urls = [
+        f"https://i.instagram.com/api/v1/media/{media_id}/info/",
+        f"https://www.instagram.com/api/v1/media/{media_id}/info/",
+    ]
+
+    for api_url in urls:
+        try:
+            with httpx.Client(timeout=30.0, follow_redirects=True) as cli:
+                resp = cli.get(api_url, headers=mobile_headers)
+            if resp.status_code == 200:
+                data = resp.json()
+                items = data.get("items") or []
+                if items:
+                    vurl = find_video_in_media(items[0])
+                    if vurl:
+                        return vurl
+                errors.append(f"{api_url}: no video in response")
+            else:
+                errors.append(f"{api_url}: HTTP {resp.status_code}")
+        except Exception as e:
+            errors.append(f"{api_url}: {e}")
+
+    # 2) Web GraphQL / fallback page fetch
+    desktop_headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "X-IG-App-ID": "936619743392459",
+        "Accept": "*/*",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Cookie": cookie_header,
+        "Referer": f"https://www.instagram.com/reel/{shortcode}/",
+    }
+    try:
+        with httpx.Client(timeout=30.0, follow_redirects=True) as cli:
+            r = cli.get(
+                f"https://www.instagram.com/reel/{shortcode}/?__a=1&__d=dis",
+                headers=desktop_headers,
+            )
+        if r.status_code == 200:
+            data = r.json()
+            items = data.get("items") or []
+            if items:
+                vurl = find_video_in_media(items[0])
+                if vurl:
+                    return vurl
+        errors.append(f"web fallback: HTTP {r.status_code}")
+    except Exception as e:
+        errors.append(f"web fallback: {e}")
+
+    raise Exception(" | ".join(errors))
+
+
+def extract_via_ytdlp(url, cookie_data):
+    sid = cookie_data.get("sessionid", "")
+    csrf = cookie_data.get("csrftoken", "")
+    dsid = cookie_data.get("ds_user_id", "")
+
+    lines = ["# Netscape HTTP Cookie File"]
+    if dsid:
+        lines.append(f".instagram.com\tTRUE\t/\tTRUE\t0\tds_user_id\t{dsid}")
+    if sid:
+        lines.append(f".instagram.com\tTRUE\t/\tTRUE\t0\tsessionid\t{sid}")
+    if csrf:
+        lines.append(f".instagram.com\tTRUE\t/\tTRUE\t0\tcsrftoken\t{csrf}")
+
+    fd, cookie_path = tempfile.mkstemp(suffix=".txt")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write("\n".join(lines) + "\n")
+
+        opts = {
+            "cookiefile": cookie_path,
+            "quiet": True,
+            "no_warnings": True,
+            "skip_download": True,
+            "noplaylist": True,
+            "impersonate": "chrome",
+            "http_headers": {
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) "
+                    "Chrome/131.0.0.0 Safari/537.36"
+                )
+            },
+        }
+
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+
+        if info.get("entries"):
+            info = next((e for e in info["entries"] if e), info)
+
+        vurl = info.get("url")
+        if not vurl and info.get("formats"):
+            best = max(
+                info["formats"],
+                key=lambda f: (f.get("height") or 0, f.get("tbr") or 0),
+            )
+            vurl = best.get("url")
+        if not vurl:
+            raise Exception("No video URL in yt-dlp response")
+        return vurl
+    finally:
+        try:
+            os.unlink(cookie_path)
+        except OSError:
+            pass
+
+
+def extract_direct_url(url, session_doc):
+    shortcode = get_shortcode(url)
+    if not shortcode:
+        raise Exception("Invalid Instagram reel URL")
+
+    raw_cookie = session_doc.get("raw") or session_doc.get("sessionid") or ""
+    cookie_data = parse_instagram_cookies(raw_cookie)
+
+    if not cookie_data.get("sessionid"):
+        raise Exception("Saved session has no sessionid")
+
+    api_err = None
+    try:
+        return extract_via_instagram_api(shortcode, cookie_data)
+    except Exception as e:
+        api_err = str(e)
+
+    try:
+        return extract_via_ytdlp(url, cookie_data)
+    except Exception as e:
+        raise Exception(f"API failed: {api_err} || yt-dlp failed: {e}")
 
 
 # ============================================================
@@ -338,7 +554,7 @@ STATUS_HTML = """
       <div class="bg-white/10 backdrop-blur-xl rounded-2xl p-4 sm:p-5 border border-white/20 space-y-4">
         <div>
           <h2 class="font-semibold mb-1.5">🎬 Reel Download Link (Browser / Telegram Bot)</h2>
-          <p class="text-xs text-slate-300 mb-2">Replace the reel URL at the end with a real Instagram reel link. Add &amp;format=json for Bot/Script JSON response.</p>
+          <p class="text-xs text-slate-300 mb-2">Replace REEL_ID with a real reel shortcode. Add &amp;format=json for Bot/Script JSON response.</p>
           <div class="flex items-stretch gap-2">
             <code id="dl-link" class="flex-1 bg-black/50 rounded-lg p-2.5 text-[11px] font-mono text-emerald-200 break-all">{{ BASE_URL }}/?key={{ key_str }}&url=https://www.instagram.com/reel/REEL_ID/</code>
             <button onclick="copyText('dl-link', this)" class="shrink-0 px-3 py-2 rounded-lg bg-purple-600 text-white text-xs font-bold">Copy</button>
@@ -387,7 +603,6 @@ DASHBOARD_HTML = """
       <div class="bg-white/10 rounded-xl px-3 py-2 border border-white/20 text-xs">Sessions: <b>{{ sessions_count }}</b></div>
     </div>
 
-    <!-- Generate -->
     <div class="bg-white/10 backdrop-blur-xl rounded-2xl p-4 sm:p-5 border border-white/20 mb-5">
       <h2 class="text-base sm:text-lg font-semibold mb-3">➕ Generate New API Key</h2>
       <form method="POST" action="{{ url_for('generate') }}" class="grid grid-cols-1 sm:grid-cols-3 gap-3">
@@ -407,7 +622,6 @@ DASHBOARD_HTML = """
       </form>
     </div>
 
-    <!-- Active Keys with full copyable URLs -->
     <div class="bg-white/10 backdrop-blur-xl rounded-2xl p-4 sm:p-5 border border-white/20 mb-5">
       <h2 class="text-base sm:text-lg font-semibold mb-3">🔑 Active API Keys (Full URLs)</h2>
       {% if keys %}
@@ -451,7 +665,7 @@ DASHBOARD_HTML = """
               </div>
             </div>
             {% else %}
-            <p class="text-[11px] text-amber-300">Old key: full URL not stored. Delete and generate a new key to get copyable URLs.</p>
+            <p class="text-[11px] text-amber-300">Old key: full URL not stored. Delete and generate a new key.</p>
             {% endif %}
           </div>
           {% endfor %}
@@ -483,10 +697,10 @@ ADMIN_HTML = """
     {% endwith %}
 
     <h1 class="text-xl sm:text-2xl font-bold mb-1">Instagram Session Manager</h1>
-    <p class="text-slate-300 text-xs sm:text-sm mb-5">Session IDs are stored in MongoDB.</p>
+    <p class="text-slate-300 text-xs sm:text-sm mb-5">Paste full cookie string (csrftoken=...; ds_user_id=...; sessionid=...) or just sessionid. Stored in MongoDB.</p>
 
     <div class="bg-white/10 backdrop-blur-xl rounded-2xl p-4 sm:p-5 border border-white/20 mb-5">
-      <h2 class="text-base sm:text-lg font-semibold mb-3">➕ Add Session ID</h2>
+      <h2 class="text-base sm:text-lg font-semibold mb-3">➕ Add Session / Cookie</h2>
       <form method="POST" action="{{ url_for('add_session') }}" class="space-y-3">
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <div class="min-w-0">
@@ -494,8 +708,8 @@ ADMIN_HTML = """
             <input type="text" name="label" placeholder="e.g. account_1" class="w-full min-w-0 px-3 py-2.5 rounded-xl bg-white/10 border border-white/20 text-white text-sm placeholder-slate-500">
           </div>
           <div class="min-w-0">
-            <label class="block text-xs text-slate-300 mb-1">Session ID (required)</label>
-            <input type="text" name="sessionid" required placeholder="paste sessionid cookie" class="w-full min-w-0 px-3 py-2.5 rounded-xl bg-white/10 border border-white/20 text-white text-sm placeholder-slate-500">
+            <label class="block text-xs text-slate-300 mb-1">Session ID / Full Cookie (required)</label>
+            <input type="text" name="sessionid" required placeholder="sessionid=...; csrftoken=...; ds_user_id=..." class="w-full min-w-0 px-3 py-2.5 rounded-xl bg-white/10 border border-white/20 text-white text-sm placeholder-slate-500">
           </div>
         </div>
         <button type="submit" class="w-full sm:w-auto px-5 py-2.5 rounded-xl bg-gradient-to-r from-purple-600 to-pink-600 font-semibold text-sm">💾 Save Session</button>
@@ -510,7 +724,7 @@ ADMIN_HTML = """
           <div class="bg-black/30 rounded-xl p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
             <div class="min-w-0 flex-1">
               <div class="font-semibold text-sm">{{ s.get('label') or "Session" }}</div>
-              <div class="text-[11px] text-slate-400 font-mono break-all">{{ s['sessionid'][:70] }}...</div>
+              <div class="text-[11px] text-slate-400 font-mono break-all">{{ (s.get('raw') or s.get('sessionid',''))[:90] }}...</div>
             </div>
             <form method="POST" action="{{ url_for('delete_session', oid=s['_id']|string) }}" class="shrink-0">
               <button type="submit" class="w-full sm:w-auto px-3 py-1.5 rounded-lg bg-red-500/25 text-red-200 text-xs font-medium border border-red-400/30">Delete</button>
@@ -615,13 +829,24 @@ def admin():
 @app.route("/admin/session/add", methods=["POST"])
 @login_required
 def add_session():
-    sid = (request.form.get("sessionid") or "").strip()
+    raw = (request.form.get("sessionid") or "").strip()
     label = (request.form.get("label") or "").strip()
-    if not sid:
+    if not raw:
         flash("Session ID required", "error")
         return redirect(url_for("admin"))
-    sessions_col.insert_one({"label": label, "sessionid": sid, "created_at": datetime.utcnow()})
-    flash("Session ID saved ✅", "success")
+    parsed = parse_instagram_cookies(raw)
+    if not parsed["sessionid"]:
+        flash("Could not find sessionid in provided text", "error")
+        return redirect(url_for("admin"))
+    sessions_col.insert_one({
+        "label": label,
+        "raw": raw,
+        "sessionid": parsed["sessionid"],
+        "csrftoken": parsed["csrftoken"],
+        "ds_user_id": parsed["ds_user_id"],
+        "created_at": datetime.utcnow(),
+    })
+    flash("Session saved ✅", "success")
     return redirect(url_for("admin"))
 
 
@@ -692,16 +917,16 @@ def _handle_universal(raw_key):
 
     picked = list(sessions_col.aggregate([{"$sample": {"size": 1}}]))
     if not picked:
-        msg = "No Instagram session ID configured in Admin Panel."
+        msg = "No Instagram session/cookie configured in Admin Panel."
         if _wants_json():
             return jsonify(error="no_session_configured"), 500
         return _show_status(raw_key, error=msg, status_code=500)
 
     try:
-        direct = extract_direct_url(url, picked[0]["sessionid"])
+        direct = extract_direct_url(url, picked[0])
     except Exception as e:
         if _wants_json():
-            return jsonify(error=f"extract_failed: {e}"), 500
+            return jsonify(success=False, error=f"extract_failed: {e}"), 500
         return _show_status(raw_key, error=f"Reel extract failed: {e}", status_code=500)
 
     new_remaining = quota_consume(key)
@@ -751,9 +976,9 @@ def api_download():
         return jsonify(error="no_session_configured"), 500
 
     try:
-        direct = extract_direct_url(url, picked[0]["sessionid"])
+        direct = extract_direct_url(url, picked[0])
     except Exception as e:
-        return jsonify(error=f"extract_failed: {e}"), 500
+        return jsonify(success=False, error=f"extract_failed: {e}"), 500
 
     new_remaining = quota_consume(key)
     if limit > 0:
@@ -772,50 +997,6 @@ def direct_dl(reel=None):
     if url:
         return redirect(f"/?key={raw_key}&url={url}")
     return _show_status(raw_key)
-
-
-def extract_direct_url(url, sessionid):
-    cookie_content = (
-        "# Netscape HTTP Cookie File\n"
-        f".instagram.com\tTRUE\t/\tTRUE\t0\tsessionid\t{sessionid}\n"
-    )
-    fd, cookie_path = tempfile.mkstemp(suffix=".txt")
-    try:
-        with os.fdopen(fd, "w") as f:
-            f.write(cookie_content)
-
-        base_opts = {
-            "cookiefile": cookie_path,
-            "quiet": True,
-            "no_warnings": True,
-            "skip_download": True,
-            "noplaylist": True,
-            "http_headers": {
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                              "AppleWebKit/537.36 (KHTML, like Gecko) "
-                              "Chrome/124.0.0.0 Safari/537.36"
-            },
-        }
-
-        try:
-            with yt_dlp.YoutubeDL(base_opts) as ydl:
-                info = ydl.extract_info(url, download=False)
-        except Exception:
-            opts2 = dict(base_opts)
-            opts2["impersonate"] = "chrome"
-            with yt_dlp.YoutubeDL(opts2) as ydl:
-                info = ydl.extract_info(url, download=False)
-
-        if info.get("entries"):
-            first = next((e for e in info["entries"] if e), None)
-            if first:
-                info = first
-        return info.get("url")
-    finally:
-        try:
-            os.unlink(cookie_path)
-        except OSError:
-            pass
 
 
 if __name__ == "__main__":
