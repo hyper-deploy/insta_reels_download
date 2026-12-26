@@ -8,7 +8,7 @@ from bson.objectid import ObjectId
 import yt_dlp
 
 # ============================================================
-# CONFIG (নতুন Render URL বসানো হয়েছে)
+# CONFIG
 # ============================================================
 MONGO_URI = os.environ.get(
     "MONGO_URI",
@@ -143,14 +143,14 @@ def resolve_reel_url():
         if not url.startswith("http"):
             if "instagram.com" in url:
                 return "https://" + url
-            if url.upper() in ("REEL_ID", "REELID", "ID", "REEL_SHORTCODE"):
+            if url.upper() in ("REEL_ID", "REELID", "ID", "REEL_SHORTCODE", "XXXX"):
                 return ""
             return f"https://www.instagram.com/reel/{url}/"
         return url
 
     reel = (request.args.get("reel") or "").strip()
     if reel:
-        if reel.upper() in ("REEL_ID", "REELID", "ID", "REEL_SHORTCODE"):
+        if reel.upper() in ("REEL_ID", "REELID", "ID", "REEL_SHORTCODE", "XXXX"):
             return ""
         if reel.startswith("http"):
             return reel
@@ -346,7 +346,7 @@ STATUS_HTML = """
         </div>
 
         <div>
-          <h2 class="font-semibold mb-1.5">🔗 শুধু Details Check Link</h2>
+          <h2 class="font-semibold mb-1.5">🔗 Details Check Link</h2>
           <div class="flex items-stretch gap-2">
             <code id="base-link" class="flex-1 bg-black/50 rounded-lg p-2.5 text-[11px] font-mono text-emerald-200 break-all">{{ BASE_URL }}/?key={{ key_str }}</code>
             <button onclick="copyText('base-link', this)" class="shrink-0 px-3 py-2 rounded-lg bg-emerald-600 text-white text-xs font-bold">Copy</button>
@@ -576,136 +576,13 @@ def logout():
     return redirect(url_for("login"))
 
 
-# ============================================================
-# ROOT + UNIVERSAL API (/?key=...)
-# ============================================================
-def _wants_json():
-    return (
-        request.args.get("format") == "json"
-        or request.path.startswith("/api/download")
-        or "application/json" in (request.headers.get("Accept") or "")
-    )
-
-
-def _show_status(raw_key, error=None, note=None, status_code=200):
-    key, err = _find_key(raw_key)
-    if err and not key:
-        return render_template_string(
-            STATUS_HTML, error=err or error, note=note, info=None,
-            key_str=raw_key, BASE_URL=BASE_URL
-        ), 401
-    info = key_status_dict(key)
-    if err:
-        error = err
-    if info["limit_reached"] and not note:
-        note = "আজকের ডাউনলোড Credit শেষ। রাত ১২টার পর আবার Credit যোগ হবে।"
-    return render_template_string(
-        STATUS_HTML, error=error, note=note, info=info,
-        key_str=raw_key, BASE_URL=BASE_URL
-    ), status_code
-
-
-@app.route("/")
-def root():
-    # key থাকলে -> Universal API (status বা download)
-    raw_key = get_api_key_from_request()
-    if raw_key:
-        return _handle_universal(raw_key)
-
-    # key না থাকলে -> Admin Dashboard / Login
-    if not session.get("logged_in"):
-        return redirect(url_for("login"))
-    return dashboard()
-
-
-def _handle_universal(raw_key):
-    url = resolve_reel_url()
-
-    # শুধু key, url নেই -> Status / Details
-    if not url:
-        if request.args.get("format") == "json" or "application/json" in (request.headers.get("Accept") or ""):
-            key, err = _find_key(raw_key)
-            if err and not key:
-                return jsonify(valid=False, error=err), 401
-            info = key_status_dict(key)
-            return jsonify(valid=not bool(err), key_info=info, error=err)
-        return _show_status(raw_key)
-
-    # url আছে -> Download
-    key, err = _find_key(raw_key)
-    if err or not key:
-        if _wants_json():
-            return jsonify(valid=False, error=err or "invalid_api_key"), 401
-        return _show_status(raw_key, error=err)
-
-    allowed, remaining, used, limit = quota_check_only(key)
-    if not allowed:
-        msg = f"আজকের ডেইলি লিমিট ({limit}) শেষ। রাত ১২টার পর রিসেট হবে।"
-        if _wants_json():
-            return jsonify(error="daily_limit_exceeded", limit=limit), 429
-        return _show_status(raw_key, note=msg, status_code=429)
-
-    picked = list(sessions_col.aggregate([{"$sample": {"size": 1}}]))
-    if not picked:
-        msg = "Admin Panel-এ কোনো Instagram sessionid সেভ করা নেই।"
-        if _wants_json():
-            return jsonify(error="no_session_configured"), 500
-        return _show_status(raw_key, error=msg, status_code=500)
-
-    try:
-        direct = extract_direct_url(url, picked[0]["sessionid"])
-    except Exception as e:
-        if _wants_json():
-            return jsonify(error=f"extract_failed: {e}"), 500
-        return _show_status(raw_key, error=f"Reel extract failed: {e}", status_code=500)
-
-    # সফল হলে credit consume
-    new_remaining = quota_consume(key)
-    if limit > 0:
-        remaining = new_remaining
-
-    if _wants_json():
-        return jsonify(success=True, download_url=direct, remaining_quota=remaining)
-    return redirect(direct)
-
-
-@app.route("/api")
-@app.route("/status")
-@app.route("/check")
-def unified_api():
-    raw_key = get_api_key_from_request()
-    return _handle_universal(raw_key)
-
-
-@app.route("/api/download", methods=["GET", "POST"])
-def api_download():
-    raw_key = get_api_key_from_request()
-    key, err = _find_key(raw_key)
-    if err or not key:
-        return jsonify(error=err or "invalid_api_key"), 401
-
-    url = resolve_reel_url()
-    if not url:
-        return jsonify(error="missing_url"), 400
-
-    allowed, remaining, used, limit = quota_check_only(key)
-    if not allowed:
-        return jsonify(error="daily_limit_exceeded", limit=limit), 429
-
-    picked = list(sessions_col.aggregate([{"$sample": {"size": 1}}]))
-    if not picked:
-        return jsonify(error="no_session_configured"), 500
-
-    try:
-        direct = extract_direct_url(url, picked[0]["sessionid"])
-    except Exception as e:
-        return jsonify(error=f"extract_failed: {e}"), 500
-
-    new_remaining = quota_consume(key)
-    if limit > 0:
-        remaining = new_remaining
-
-    return jsonify(success=True, download_url=direct, remaining_quota=remaining)
+@app.route("/dashboard")
+@login_required
+def dashboard():
+    keys = list(api_keys_col.find().sort("created_at", -1))
+    sessions_count = sessions_col.count_documents({})
+    new_key = session.get("new_key")
+    return render(DASHBOARD_HTML, "dash", keys=keys, sessions_count=sessions_count, new_key=new_key, BASE_URL=BASE_URL)
 
 
 @app.route("/generate", methods=["POST"])
@@ -789,7 +666,132 @@ def delete_session(oid):
     return redirect(url_for("admin"))
 
 
-# Backward compatibility
+# ============================================================
+# ROOT + UNIVERSAL API (/?key=...)
+# ============================================================
+def _wants_json():
+    return (
+        request.args.get("format") == "json"
+        or request.path.startswith("/api/download")
+        or "application/json" in (request.headers.get("Accept") or "")
+    )
+
+
+def _show_status(raw_key, error=None, note=None, status_code=200):
+    key, err = _find_key(raw_key)
+    if err and not key:
+        return render_template_string(
+            STATUS_HTML, error=err or error, note=note, info=None,
+            key_str=raw_key, BASE_URL=BASE_URL
+        ), 401
+    info = key_status_dict(key)
+    if err:
+        error = err
+    if info["limit_reached"] and not note:
+        note = "আজকের ডাউনলোড Credit শেষ। রাত ১২টার পর আবার Credit যোগ হবে।"
+    return render_template_string(
+        STATUS_HTML, error=error, note=note, info=info,
+        key_str=raw_key, BASE_URL=BASE_URL
+    ), status_code
+
+
+def _handle_universal(raw_key):
+    url = resolve_reel_url()
+
+    if not url:
+        if request.args.get("format") == "json" or "application/json" in (request.headers.get("Accept") or ""):
+            key, err = _find_key(raw_key)
+            if err and not key:
+                return jsonify(valid=False, error=err), 401
+            info = key_status_dict(key)
+            return jsonify(valid=not bool(err), key_info=info, error=err)
+        return _show_status(raw_key)
+
+    key, err = _find_key(raw_key)
+    if err or not key:
+        if _wants_json():
+            return jsonify(valid=False, error=err or "invalid_api_key"), 401
+        return _show_status(raw_key, error=err)
+
+    allowed, remaining, used, limit = quota_check_only(key)
+    if not allowed:
+        msg = f"আজকের ডেইলি লিমিট ({limit}) শেষ। রাত ১২টার পর রিসেট হবে।"
+        if _wants_json():
+            return jsonify(error="daily_limit_exceeded", limit=limit), 429
+        return _show_status(raw_key, note=msg, status_code=429)
+
+    picked = list(sessions_col.aggregate([{"$sample": {"size": 1}}]))
+    if not picked:
+        msg = "Admin Panel-এ কোনো Instagram sessionid সেভ করা নেই।"
+        if _wants_json():
+            return jsonify(error="no_session_configured"), 500
+        return _show_status(raw_key, error=msg, status_code=500)
+
+    try:
+        direct = extract_direct_url(url, picked[0]["sessionid"])
+    except Exception as e:
+        if _wants_json():
+            return jsonify(error=f"extract_failed: {e}"), 500
+        return _show_status(raw_key, error=f"Reel extract failed: {e}", status_code=500)
+
+    new_remaining = quota_consume(key)
+    if limit > 0:
+        remaining = new_remaining
+
+    if _wants_json():
+        return jsonify(success=True, download_url=direct, remaining_quota=remaining)
+    return redirect(direct)
+
+
+@app.route("/")
+def root():
+    raw_key = get_api_key_from_request()
+    if raw_key:
+        return _handle_universal(raw_key)
+    if not session.get("logged_in"):
+        return redirect(url_for("login"))
+    return redirect(url_for("dashboard"))
+
+
+@app.route("/api")
+@app.route("/status")
+@app.route("/check")
+def unified_api():
+    raw_key = get_api_key_from_request()
+    return _handle_universal(raw_key)
+
+
+@app.route("/api/download", methods=["GET", "POST"])
+def api_download():
+    raw_key = get_api_key_from_request()
+    key, err = _find_key(raw_key)
+    if err or not key:
+        return jsonify(error=err or "invalid_api_key"), 401
+
+    url = resolve_reel_url()
+    if not url:
+        return jsonify(error="missing_url"), 400
+
+    allowed, remaining, used, limit = quota_check_only(key)
+    if not allowed:
+        return jsonify(error="daily_limit_exceeded", limit=limit), 429
+
+    picked = list(sessions_col.aggregate([{"$sample": {"size": 1}}]))
+    if not picked:
+        return jsonify(error="no_session_configured"), 500
+
+    try:
+        direct = extract_direct_url(url, picked[0]["sessionid"])
+    except Exception as e:
+        return jsonify(error=f"extract_failed: {e}"), 500
+
+    new_remaining = quota_consume(key)
+    if limit > 0:
+        remaining = new_remaining
+
+    return jsonify(success=True, download_url=direct, remaining_quota=remaining)
+
+
 @app.route("/dl")
 @app.route("/dl/<reel>")
 def direct_dl(reel=None):
