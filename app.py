@@ -52,15 +52,15 @@ def login_required(f):
     return w
 
 
-def bd_today():
-    return (datetime.utcnow() + timedelta(hours=6)).strftime("%Y-%m-%d")
+def utc_today():
+    return datetime.utcnow().strftime("%Y-%m-%d")
 
 
 def quota_check_only(key):
     limit = key.get("daily_limit", 0)
     if limit == 0:
         return True, None, 0, 0
-    today = bd_today()
+    today = utc_today()
     doc = quotas_col.find_one({"key_id": str(key["_id"]), "date": today})
     used = (doc or {}).get("count", 0)
     remaining = max(0, limit - used)
@@ -72,7 +72,7 @@ def quota_consume(key):
     limit = key.get("daily_limit", 0)
     if limit == 0:
         return None
-    today = bd_today()
+    today = utc_today()
     doc = quotas_col.find_one_and_update(
         {"key_id": str(key["_id"]), "date": today},
         {
@@ -124,7 +124,7 @@ def key_status_dict(key):
         "used_today": used,
         "remaining_today": remaining if limit > 0 else None,
         "limit_reached": (limit > 0 and not allowed),
-        "resets_at": "রাত ১২:০০ (বাংলাদেশ সময়)",
+        "resets_at": "12:00 AM Midnight",
     }
 
 
@@ -162,17 +162,17 @@ def resolve_reel_url():
 
 def _find_key(raw_key):
     if not raw_key:
-        return None, "API key দেওয়া হয়নি। লিংকে ?key=YOUR_API_KEY যোগ করুন।"
+        return None, "API key missing. Add ?key=YOUR_API_KEY to the URL."
     key = api_keys_col.find_one({"key_hash": hash_key(raw_key), "active": True})
     if not key:
-        return None, "API key টি বৈধ নয় বা ডিলিট করা হয়েছে।"
+        return None, "Invalid API key or key has been deleted."
     if key.get("expires_at") and key["expires_at"] < datetime.utcnow():
-        return key, "API key-এর মেয়াদ শেষ হয়ে গেছে।"
+        return key, "API key has expired."
     return key, None
 
 
 # ============================================================
-# TEMPLATES
+# TEMPLATES (All English)
 # ============================================================
 COMMON_STYLE = """
 <meta charset="UTF-8">
@@ -233,7 +233,7 @@ BASE_NAV = """
 
 LOGIN_HTML = """
 <!DOCTYPE html>
-<html lang="bn">
+<html lang="en">
 <head><title>Login</title>""" + COMMON_STYLE + """</head>
 <body class="min-h-screen w-full bg-gradient-to-br from-slate-900 via-purple-900 to-slate-900 flex items-center justify-center px-4 py-6 text-white">
   <div class="w-full max-w-sm">
@@ -258,14 +258,14 @@ LOGIN_HTML = """
 
 STATUS_HTML = """
 <!DOCTYPE html>
-<html lang="bn">
+<html lang="en">
 <head><title>API Status</title>""" + COMMON_STYLE + """</head>
 <body class="min-h-screen w-full bg-gradient-to-br from-slate-900 via-purple-900 to-slate-900 text-white">
   <main class="w-full max-w-2xl mx-auto px-3 sm:px-6 py-6">
 
     <div class="text-center mb-5">
       <h1 class="text-xl sm:text-2xl font-bold">🔍 API Link Status & Details</h1>
-      <p class="text-slate-300 text-xs mt-1">লিংক কাজ করছে কি না, Credit ও Days</p>
+      <p class="text-slate-300 text-xs mt-1">Check if the link is active, credits and expiry</p>
     </div>
 
     {% if error %}
@@ -298,12 +298,12 @@ STATUS_HTML = """
             <span class="text-slate-300">📅 Expiry / Days</span>
             <span class="font-semibold text-right">
               {% if info.permanent %}
-                Permanent (কোনো মেয়াদ নেই)
+                Permanent
               {% else %}
                 {{ info.expires_at }}
                 <br>
                 <span class="text-xs text-slate-400">
-                  {% if info.expired %}মেয়াদ শেষ{% else %}{{ info.days_left }} দিন বাকি{% endif %}
+                  {% if info.expired %}Expired{% else %}{{ info.days_left }} day(s) left{% endif %}
                 </span>
               {% endif %}
             </span>
@@ -312,7 +312,7 @@ STATUS_HTML = """
           <div class="flex justify-between gap-3 bg-black/30 rounded-xl p-3">
             <span class="text-slate-300">🎯 Daily Limit</span>
             <span class="font-semibold">
-              {% if info.unlimited %}Unlimited{% else %}{{ info.daily_limit }} / দিন{% endif %}
+              {% if info.unlimited %}Unlimited{% else %}{{ info.daily_limit }} / day{% endif %}
             </span>
           </div>
 
@@ -322,7 +322,7 @@ STATUS_HTML = """
               {% if info.unlimited %}
                 Unlimited
               {% else %}
-                {{ info.remaining_today }} বাকি (ব্যবহৃত: {{ info.used_today }})
+                {{ info.remaining_today }} left (used: {{ info.used_today }})
               {% endif %}
             </span>
           </div>
@@ -338,7 +338,7 @@ STATUS_HTML = """
       <div class="bg-white/10 backdrop-blur-xl rounded-2xl p-4 sm:p-5 border border-white/20 space-y-4">
         <div>
           <h2 class="font-semibold mb-1.5">🎬 Reel Download Link (Browser / Telegram Bot)</h2>
-          <p class="text-xs text-slate-300 mb-2">শেষে <b>url=</b> দিয়ে আসল রিলের লিংক বসান। ব্রাউজারে খুললে সরাসরি ভিডিও নামবে, আর Bot/Code-এ JSON চাইলে শেষে <b>&amp;format=json</b> দিন।</p>
+          <p class="text-xs text-slate-300 mb-2">Replace the reel URL at the end with a real Instagram reel link. Add &amp;format=json for Bot/Script JSON response.</p>
           <div class="flex items-stretch gap-2">
             <code id="dl-link" class="flex-1 bg-black/50 rounded-lg p-2.5 text-[11px] font-mono text-emerald-200 break-all">{{ BASE_URL }}/?key={{ key_str }}&url=https://www.instagram.com/reel/REEL_ID/</code>
             <button onclick="copyText('dl-link', this)" class="shrink-0 px-3 py-2 rounded-lg bg-purple-600 text-white text-xs font-bold">Copy</button>
@@ -363,7 +363,7 @@ STATUS_HTML = """
 
 DASHBOARD_HTML = """
 <!DOCTYPE html>
-<html lang="bn">
+<html lang="en">
 <head><title>Dashboard</title>""" + COMMON_STYLE + """</head>
 <body class="min-h-screen w-full bg-gradient-to-br from-slate-900 via-purple-900 to-slate-900 text-white">
   {{ nav|safe }}
@@ -379,32 +379,15 @@ DASHBOARD_HTML = """
       {% endfor %}
     {% endwith %}
 
-    {% if new_key %}
-    <div class="bg-gradient-to-br from-emerald-500/25 to-teal-500/15 border-2 border-emerald-400 rounded-2xl p-4 sm:p-5 mb-5">
-      <div class="flex items-start justify-between gap-2 mb-2.5">
-        <div>
-          <h3 class="font-bold text-emerald-100 text-sm sm:text-base">🎉 Your New API Key</h3>
-          <p class="text-[11px] text-emerald-100/70 mt-0.5">এখনই কপি করে সংরক্ষণ করুন</p>
-        </div>
-        <form method="POST" action="{{ url_for('dismiss_key') }}">
-          <button type="submit" class="text-[11px] px-2.5 py-1 rounded-lg bg-black/40 text-emerald-100 border border-emerald-400/40 shrink-0">✕ Dismiss</button>
-        </form>
-      </div>
-      <div class="flex flex-col sm:flex-row items-stretch gap-2">
-        <code id="new-key-val" class="flex-1 bg-black/50 rounded-lg p-2.5 text-[11px] sm:text-xs font-mono text-emerald-100 break-all">{{ new_key }}</code>
-        <button onclick="copyText('new-key-val', this)" class="shrink-0 px-4 py-2.5 rounded-lg bg-emerald-500 hover:bg-emerald-600 text-white text-xs font-bold">📋 Copy Key</button>
-      </div>
-    </div>
-    {% endif %}
-
     <div class="flex flex-wrap items-center justify-between gap-2 mb-5">
       <div>
         <h1 class="text-xl sm:text-2xl font-bold">API Key Manager</h1>
-        <p class="text-slate-300 text-xs sm:text-sm">Generate, view, delete API keys</p>
+        <p class="text-slate-300 text-xs sm:text-sm">Generate, copy links, and delete API keys</p>
       </div>
       <div class="bg-white/10 rounded-xl px-3 py-2 border border-white/20 text-xs">Sessions: <b>{{ sessions_count }}</b></div>
     </div>
 
+    <!-- Generate -->
     <div class="bg-white/10 backdrop-blur-xl rounded-2xl p-4 sm:p-5 border border-white/20 mb-5">
       <h2 class="text-base sm:text-lg font-semibold mb-3">➕ Generate New API Key</h2>
       <form method="POST" action="{{ url_for('generate') }}" class="grid grid-cols-1 sm:grid-cols-3 gap-3">
@@ -424,62 +407,58 @@ DASHBOARD_HTML = """
       </form>
     </div>
 
+    <!-- Active Keys with full copyable URLs -->
     <div class="bg-white/10 backdrop-blur-xl rounded-2xl p-4 sm:p-5 border border-white/20 mb-5">
-      <h2 class="text-base sm:text-lg font-semibold mb-3">🔑 Active API Keys</h2>
+      <h2 class="text-base sm:text-lg font-semibold mb-3">🔑 Active API Keys (Full URLs)</h2>
       {% if keys %}
-        <div class="space-y-2.5">
+        <div class="space-y-4">
           {% for k in keys %}
-          <div class="bg-black/30 rounded-xl p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
-            <div class="min-w-0 flex-1">
-              <div class="font-mono text-xs sm:text-sm break-all">{{ k['key_preview'] }}</div>
-              <div class="text-[11px] text-slate-400 mt-1">
-                Limit: {% if k['daily_limit'] == 0 %}Unlimited{% else %}{{ k['daily_limit'] }}/day{% endif %}
-                • {% if k['expires_at'] %}Expires {{ k['expires_at'].strftime('%Y-%m-%d') }}{% else %}Permanent{% endif %}
+          <div class="bg-black/30 rounded-xl p-3 sm:p-4 border border-white/10">
+            <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-3">
+              <div class="min-w-0 flex-1">
+                <div class="font-mono text-xs sm:text-sm break-all text-emerald-200">
+                  {{ k.get('raw_key') or k['key_preview'] }}
+                </div>
+                <div class="text-[11px] text-slate-400 mt-1">
+                  Limit: {% if k['daily_limit'] == 0 %}Unlimited{% else %}{{ k['daily_limit'] }}/day{% endif %}
+                  • {% if k['expires_at'] %}Expires {{ k['expires_at'].strftime('%Y-%m-%d') }}{% else %}Permanent{% endif %}
+                </div>
+              </div>
+              <form method="POST" action="{{ url_for('delete_key', oid=k['_id']|string) }}" class="shrink-0">
+                <button type="submit" class="w-full sm:w-auto px-3 py-1.5 rounded-lg bg-red-500/25 text-red-200 text-xs font-medium border border-red-400/30">Delete</button>
+              </form>
+            </div>
+
+            {% if k.get('raw_key') %}
+            <div class="space-y-2.5">
+              <div>
+                <div class="flex items-center justify-between mb-1">
+                  <span class="text-[11px] font-semibold text-emerald-300">🔍 Status / Details URL</span>
+                  <div class="flex gap-1.5">
+                    <button onclick="copyText('status-url-{{ k['_id'] }}', this)" class="px-2 py-0.5 rounded bg-emerald-600 text-white text-[11px] font-medium">Copy</button>
+                    <a href="{{ BASE_URL }}/?key={{ k['raw_key'] }}" target="_blank" class="px-2 py-0.5 rounded bg-purple-600 text-white text-[11px] font-medium">Open</a>
+                  </div>
+                </div>
+                <code id="status-url-{{ k['_id'] }}" class="block bg-black/50 rounded-lg p-2 text-[11px] font-mono text-emerald-200 break-all">{{ BASE_URL }}/?key={{ k['raw_key'] }}</code>
+              </div>
+
+              <div>
+                <div class="flex items-center justify-between mb-1">
+                  <span class="text-[11px] font-semibold text-slate-200">🎬 Reel Download URL</span>
+                  <button onclick="copyText('dl-url-{{ k['_id'] }}', this)" class="px-2 py-0.5 rounded bg-purple-600 text-white text-[11px] font-medium">Copy</button>
+                </div>
+                <code id="dl-url-{{ k['_id'] }}" class="block bg-black/50 rounded-lg p-2 text-[11px] font-mono text-emerald-200 break-all">{{ BASE_URL }}/?key={{ k['raw_key'] }}&url=https://www.instagram.com/reel/REEL_ID/</code>
               </div>
             </div>
-            <form method="POST" action="{{ url_for('delete_key', oid=k['_id']|string) }}" class="shrink-0">
-              <button type="submit" class="w-full sm:w-auto px-3 py-1.5 rounded-lg bg-red-500/25 text-red-200 text-xs font-medium border border-red-400/30">Delete</button>
-            </form>
+            {% else %}
+            <p class="text-[11px] text-amber-300">Old key: full URL not stored. Delete and generate a new key to get copyable URLs.</p>
+            {% endif %}
           </div>
           {% endfor %}
         </div>
       {% else %}
         <p class="text-slate-400 text-xs sm:text-sm">No API keys yet.</p>
       {% endif %}
-    </div>
-
-    <div class="bg-white/10 backdrop-blur-xl rounded-2xl p-4 sm:p-5 border border-white/20">
-      <h2 class="text-base sm:text-lg font-semibold mb-1">🚀 Universal Link (Website + Key)</h2>
-      <p class="text-[11px] text-slate-400 mb-3">এই লিংক Google/Browser, Telegram Bot বা যেকোনো জায়গায় ব্যবহার করা যাবে।</p>
-
-      {% set K = new_key if new_key else 'YOUR_API_KEY' %}
-
-      <div class="mb-4">
-        <div class="flex items-center justify-between mb-1.5">
-          <span class="text-xs font-semibold text-emerald-300">🔍 Details / Status Link</span>
-          <div class="flex gap-1.5">
-            <button onclick="copyText('main-link', this)" class="px-2.5 py-1 rounded-lg bg-emerald-600 text-white text-[11px] font-medium">Copy</button>
-            <a href="{{ BASE_URL }}/?key={{ K }}" target="_blank" class="px-2.5 py-1 rounded-lg bg-purple-600 text-white text-[11px] font-medium">Open</a>
-          </div>
-        </div>
-        <pre id="main-link" class="bg-black/40 rounded-lg p-2.5 text-[11px] sm:text-xs text-emerald-200 overflow-x-auto whitespace-pre-wrap break-all">{{ BASE_URL }}/?key={{ K }}</pre>
-      </div>
-
-      <div class="mb-4">
-        <div class="flex items-center justify-between mb-1.5">
-          <span class="text-xs font-semibold text-slate-200">🎬 Reel Download Link (Browser / Bot)</span>
-          <button onclick="copyText('dl-format', this)" class="px-2.5 py-1 rounded-lg bg-purple-600 text-white text-[11px] font-medium">Copy</button>
-        </div>
-        <pre id="dl-format" class="bg-black/40 rounded-lg p-2.5 text-[11px] sm:text-xs text-emerald-200 overflow-x-auto whitespace-pre-wrap break-all">{{ BASE_URL }}/?key={{ K }}&url=https://www.instagram.com/reel/XXXX/</pre>
-      </div>
-
-      <div>
-        <div class="flex items-center justify-between mb-1.5">
-          <span class="text-xs font-semibold text-slate-200">🤖 Bot / Script JSON Link</span>
-          <button onclick="copyText('json-format', this)" class="px-2.5 py-1 rounded-lg bg-purple-600 text-white text-[11px] font-medium">Copy</button>
-        </div>
-        <pre id="json-format" class="bg-black/40 rounded-lg p-2.5 text-[11px] sm:text-xs text-emerald-200 overflow-x-auto whitespace-pre-wrap break-all">{{ BASE_URL }}/?key={{ K }}&url=https://www.instagram.com/reel/XXXX/&format=json</pre>
-      </div>
     </div>
   </main>
   """ + COPY_SCRIPT + """
@@ -489,7 +468,7 @@ DASHBOARD_HTML = """
 
 ADMIN_HTML = """
 <!DOCTYPE html>
-<html lang="bn">
+<html lang="en">
 <head><title>Admin Panel</title>""" + COMMON_STYLE + """</head>
 <body class="min-h-screen w-full bg-gradient-to-br from-slate-900 via-purple-900 to-slate-900 text-white">
   {{ nav|safe }}
@@ -504,7 +483,7 @@ ADMIN_HTML = """
     {% endwith %}
 
     <h1 class="text-xl sm:text-2xl font-bold mb-1">Instagram Session Manager</h1>
-    <p class="text-slate-300 text-xs sm:text-sm mb-5">Session IDs MongoDB-তে সেভ হয়।</p>
+    <p class="text-slate-300 text-xs sm:text-sm mb-5">Session IDs are stored in MongoDB.</p>
 
     <div class="bg-white/10 backdrop-blur-xl rounded-2xl p-4 sm:p-5 border border-white/20 mb-5">
       <h2 class="text-base sm:text-lg font-semibold mb-3">➕ Add Session ID</h2>
@@ -581,8 +560,7 @@ def logout():
 def dashboard():
     keys = list(api_keys_col.find().sort("created_at", -1))
     sessions_count = sessions_col.count_documents({})
-    new_key = session.get("new_key")
-    return render(DASHBOARD_HTML, "dash", keys=keys, sessions_count=sessions_count, new_key=new_key, BASE_URL=BASE_URL)
+    return render(DASHBOARD_HTML, "dash", keys=keys, sessions_count=sessions_count, BASE_URL=BASE_URL)
 
 
 @app.route("/generate", methods=["POST"])
@@ -603,22 +581,14 @@ def generate():
 
     api_keys_col.insert_one({
         "key_hash": hash_key(raw),
+        "raw_key": raw,
         "key_preview": raw[:14] + "..." + raw[-4:],
         "expires_at": expires,
         "daily_limit": limit,
         "active": True,
         "created_at": datetime.utcnow(),
     })
-    session["new_key"] = raw
-    flash("✅ API Key generated", "success")
-    return redirect(url_for("dashboard"))
-
-
-@app.route("/key/dismiss", methods=["POST"])
-@login_required
-def dismiss_key():
-    session.pop("new_key", None)
-    flash("New key dismissed", "success")
+    flash("✅ API Key generated successfully", "success")
     return redirect(url_for("dashboard"))
 
 
@@ -667,7 +637,7 @@ def delete_session(oid):
 
 
 # ============================================================
-# ROOT + UNIVERSAL API (/?key=...)
+# UNIVERSAL API
 # ============================================================
 def _wants_json():
     return (
@@ -688,7 +658,7 @@ def _show_status(raw_key, error=None, note=None, status_code=200):
     if err:
         error = err
     if info["limit_reached"] and not note:
-        note = "আজকের ডাউনলোড Credit শেষ। রাত ১২টার পর আবার Credit যোগ হবে।"
+        note = "Daily download limit reached. Credits reset at 12:00 AM Midnight."
     return render_template_string(
         STATUS_HTML, error=error, note=note, info=info,
         key_str=raw_key, BASE_URL=BASE_URL
@@ -699,7 +669,7 @@ def _handle_universal(raw_key):
     url = resolve_reel_url()
 
     if not url:
-        if request.args.get("format") == "json" or "application/json" in (request.headers.get("Accept") or ""):
+        if _wants_json():
             key, err = _find_key(raw_key)
             if err and not key:
                 return jsonify(valid=False, error=err), 401
@@ -715,14 +685,14 @@ def _handle_universal(raw_key):
 
     allowed, remaining, used, limit = quota_check_only(key)
     if not allowed:
-        msg = f"আজকের ডেইলি লিমিট ({limit}) শেষ। রাত ১২টার পর রিসেট হবে।"
+        msg = f"Daily limit ({limit}) reached. Resets at 12:00 AM Midnight."
         if _wants_json():
             return jsonify(error="daily_limit_exceeded", limit=limit), 429
         return _show_status(raw_key, note=msg, status_code=429)
 
     picked = list(sessions_col.aggregate([{"$sample": {"size": 1}}]))
     if not picked:
-        msg = "Admin Panel-এ কোনো Instagram sessionid সেভ করা নেই।"
+        msg = "No Instagram session ID configured in Admin Panel."
         if _wants_json():
             return jsonify(error="no_session_configured"), 500
         return _show_status(raw_key, error=msg, status_code=500)
